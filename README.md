@@ -8,7 +8,7 @@ Keep full ownership of your feeder's detection history, photos, and MP4 videos b
 
 - **Full event history sync** into SQLite (`data/birdfy.db`), CSV (`data/events.csv`), and JSON (`data/events.json`).
 - **Incremental media archiver** for 1080p photos and MP4 clips (`data/media/YYYY-MM-DD/`), plus fast local thumbnails (`data/thumbs/`).
-- **Self-contained HTML dashboard** (`data/dashboard.html`): daily stacked visits, hourly activity rhythm, species breakdown, species-filtered photo gallery, and in-page photo/video lightbox.
+- **Carnet** opens the latest day with bird visits in `data/dashboard.html`. Choose a date, expand a species, or play a local clip. The charts and filterable gallery remain available below the journal.
 - **Multi-language species names**: pulls Birdfy's official species translations (`--lang en`, `fr`, `de`, `es`, `it`, `nl`, `pt`, `ja`, `zh`, etc.).
 - **All Birdfy login flows**: email + password, email one-time code (`--otp`), or browser session import (`import-ls`) for **Sign in with Apple / Facebook**.
 - **Automatic token refresh** (`auth/refreshtoken`) + built-in hourly **macOS `launchd`** scheduler (and cron snippet for Linux).
@@ -60,6 +60,8 @@ python3 birdfy_cli.py --lang fr sync
 open data/dashboard.html        # macOS
 xdg-open data/dashboard.html    # Linux
 ```
+
+Keep the `media/` and `thumbs/` folders beside the dashboard when you move the archive. The page uses relative links to open photos and clips offline.
 
 ## CLI Reference
 

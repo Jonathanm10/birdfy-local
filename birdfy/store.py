@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import csv
 import json
+import math
 import sqlite3
 from collections import Counter
 from datetime import datetime, timezone
@@ -105,17 +106,20 @@ NON_BIRD_LABEL = {
 }
 
 
-def parse_event_ai(raw_event: dict[str, Any]) -> dict[str, Any]:
-    """Extract normalized AI detection metadata from a Birdfy event payload."""
-    desc: dict[str, Any] = {}
+def _event_description(raw_event: dict[str, Any]) -> dict[str, Any]:
     raw_desc = raw_event.get("description")
     if isinstance(raw_desc, str) and raw_desc.strip():
         try:
             desc = json.loads(raw_desc)
         except json.JSONDecodeError:
-            desc = {}
-    elif isinstance(raw_desc, dict):
-        desc = raw_desc
+            return {}
+        return desc if isinstance(desc, dict) else {}
+    return raw_desc if isinstance(raw_desc, dict) else {}
+
+
+def parse_event_ai(raw_event: dict[str, Any]) -> dict[str, Any]:
+    """Extract normalized AI detection metadata from a Birdfy event payload."""
+    desc = _event_description(raw_event)
 
     ai_labels = desc.get("aiLabels")
     if not isinstance(ai_labels, dict):
@@ -186,6 +190,64 @@ def parse_event_ai(raw_event: dict[str, Any]) -> dict[str, Any]:
         "avg_confidence": (sum(all_confidences) / len(all_confidences)) if all_confidences else None,
         "track_count": len(all_tracks) if all_tracks else (1 if is_bird else 0),
         "frame_count": len(ai_labels),
+    }
+
+
+STEADY_MAX_SHIFT = 0.12
+# Camera boxes touching the frame edge can sum to a hair over 1 in floating point.
+_BOX_EDGE_TOLERANCE = 1e-6
+
+
+def _bird_boxes(frame_groups: Any) -> list[dict[str, Any]]:
+    if not isinstance(frame_groups, list):
+        return []
+    boxes = []
+    for group in frame_groups:
+        if not isinstance(group, dict) or str(group.get("name") or "").lower() != "bird":
+            continue
+        objects = group.get("objects")
+        for obj in objects if isinstance(objects, list) else []:
+            if not isinstance(obj, dict):
+                continue
+            edges = [obj.get(k) for k in ("left", "top", "width", "height")]
+            if not all(isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) for v in edges):
+                continue
+            x, y, w, h = edges
+            if x >= 0 and y >= 0 and w > 0 and h > 0 and x + w <= 1 + _BOX_EDGE_TOLERANCE and y + h <= 1 + _BOX_EDGE_TOLERANCE:
+                boxes.append({"x": x, "y": y, "w": w, "h": h, "desc": obj.get("desc"), "track": obj.get("track")})
+    return boxes
+
+
+def first_frame_bird_box(raw_json: str, species_en: str | None) -> dict[str, Any] | None:
+    """Box of the bird in the saved photo, which is the event's first labelled frame, as fractions of the frame.
+
+    `steady` means the same track stayed near its initial position in the next sighting.
+    """
+    try:
+        raw_event = json.loads(raw_json)
+    except (TypeError, ValueError):
+        return None
+    labels = _event_description(raw_event).get("aiLabels") if isinstance(raw_event, dict) else None
+    if not isinstance(labels, dict):
+        return None
+    try:
+        ordered = sorted(labels.items(), key=lambda kv: float(kv[0]))
+    except ValueError:
+        return None
+    frames = (_bird_boxes(groups) for _, groups in ordered)
+    first = next(frames, [])
+    if not first:
+        return None
+    named = [b for b in first if b["desc"] == species_en] or first
+    bird = max(named, key=lambda b: b["w"] * b["h"])
+
+    def centre(box: dict[str, Any]) -> tuple[float, float]:
+        return box["x"] + box["w"] / 2, box["y"] + box["h"] / 2
+
+    later = next((b for frame in frames for b in frame if bird["track"] is not None and b["track"] == bird["track"]), None)
+    return {
+        **{k: round(bird[k], 4) for k in ("x", "y", "w", "h")},
+        "steady": later is not None and math.dist(centre(bird), centre(later)) < STEADY_MAX_SHIFT,
     }
 
 
@@ -637,3 +699,42 @@ class BirdfyStore:
             "recent": recent,
             "gallery": gallery,
         }
+
+    def dashboard_visits(self, lang: str = "en") -> list[dict[str, Any]]:
+        """Every bird visit, newest first, with its saved media paths, for the dashboard's day view."""
+        fallback = GENERIC_FALLBACKS.get(lang, GENERIC_FALLBACKS["en"])["Bird"]
+        tax_cols = {row["name"] for row in self.conn.execute("PRAGMA table_info(species_taxonomy)").fetchall()}
+        # Databases from before name_local keep French names in name_fr, even after a later sync in English.
+        preferred_french_name = "t.name_fr, " if lang == "fr" and "name_fr" in tax_cols else ""
+        rows = self.conn.execute(
+            f"""
+            SELECT
+                e.local_date,
+                substr(e.alert_iso_local, 12, 5) AS local_time,
+                COALESCE({preferred_french_name}NULLIF(t.name_local, t.name_en), e.primary_species_local, e.primary_species_en) AS species,
+                e.primary_species_en, e.raw_json,
+                e.local_thumb_path, e.local_pic_path, e.local_video_path
+            FROM events e
+            LEFT JOIN species_taxonomy t ON t.name_en = e.primary_species_en
+            WHERE e.is_bird = 1
+            ORDER BY e.alert_time_ms DESC, e.alarm_id DESC
+            """
+        )
+        labels = {"Bird": fallback}
+        visits = []
+        for r in rows:
+            species_id = r["primary_species_en"] or "Bird"
+            if lang != "en" and r["species"] and r["species"] != species_id:
+                labels.setdefault(species_id, r["species"])
+            visits.append({
+                "date": r["local_date"],
+                "time": r["local_time"],
+                "species_id": species_id,
+                "box": first_frame_bird_box(r["raw_json"], r["primary_species_en"]),
+                "thumb_path": r["local_thumb_path"],
+                "pic_path": r["local_pic_path"],
+                "video_path": r["local_video_path"],
+            })
+        for visit in visits:
+            visit["species"] = labels.get(visit["species_id"], visit["species_id"])
+        return visits
