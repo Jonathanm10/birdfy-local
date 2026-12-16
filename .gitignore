@@ -1,6 +1,9 @@
 .birdfy-session.json
+.birdfy-r2.json
 .env
 data/
+worker/wrangler.toml
+worker/.wrangler/
 __pycache__/
 *.pyc
 .venv/

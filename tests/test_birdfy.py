@@ -320,5 +320,98 @@ class TestDashboardDayView(unittest.TestCase):
                 self.assertEqual([v["time"] for v in data["visits"]], ["10:00"])
 
 
+class TestR2Publish(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        self.store = BirdfyStore(self.root / "birdfy.db")
+
+    def tearDown(self) -> None:
+        self.store.close()
+        self._tmp.cleanup()
+
+    def test_publish_filters_by_retention_allowlists_media_and_prunes_stale(self) -> None:
+        from datetime import date, datetime, timezone
+        from birdfy.publish import _md5_hex, publish_to_r2
+
+        recent_ms = int(datetime(2026, 12, 15, 10, 0, tzinfo=timezone.utc).timestamp() * 1000)
+        old_ms = int(datetime(2026, 8, 1, 10, 0, tzinfo=timezone.utc).timestamp() * 1000)
+        self.store.upsert_events(
+            "SN1",
+            [
+                _bird_event("recent1", recent_ms, "Great Tit"),
+                _bird_event("old1", old_ms, "Eurasian Blue Tit"),
+            ],
+            tz_name="UTC",
+        )
+
+        recent_thumb = self.root / "thumbs" / "recent1.jpg"
+        recent_vid = self.root / "media" / "2026-12-15" / "recent1.mp4"
+        old_thumb = self.root / "thumbs" / "old1.jpg"
+        secret_file = self.root / "birdfy.db"
+        for f, payload in ((recent_thumb, b"thumb-new"), (recent_vid, b"mp4-new"), (old_thumb, b"thumb-old")):
+            f.parent.mkdir(parents=True, exist_ok=True)
+            f.write_bytes(payload)
+
+        self.store.update_event_media("SN1", "recent1", thumb_path=str(recent_thumb), video_path=str(recent_vid))
+        self.store.update_event_media("SN1", "old1", thumb_path=str(old_thumb))
+        self.assertTrue(secret_file.exists())
+
+        calls: list[tuple[str, str]] = []
+        fake_r2 = mock.MagicMock()
+        fake_r2.list_objects.return_value = {
+            "thumbs/recent1.jpg": {"size": len(b"thumb-new"), "etag": _md5_hex(b"thumb-new")},
+            "thumbs/old1.jpg": {"size": len(b"thumb-old"), "etag": _md5_hex(b"thumb-old")},
+            "media/2026-08-01/stale.mp4": {"size": 10, "etag": "abc"},
+        }
+        fake_r2.put_file.side_effect = lambda key, path, cache_control=None: calls.append(("put_file", key))
+        fake_r2.put_bytes.side_effect = lambda key, data, content_type=None, cache_control=None: calls.append(("put_bytes", key))
+        fake_r2.delete_object.side_effect = lambda key: calls.append(("delete", key))
+
+        res = publish_to_r2(
+            self.store,
+            out_dir=self.root,
+            r2_client=fake_r2,
+            lang="fr",
+            retention_days=90,
+            today=date(2026, 12, 16),
+        )
+
+        self.assertEqual(res["media_uploaded"], 1)
+        self.assertEqual(res["media_skipped"], 1)
+        self.assertEqual(res["html_uploaded"], 1)
+        self.assertEqual(res["deleted"], 2)
+        self.assertEqual(res["total_remote_after"], 3)
+        self.assertEqual(calls[0], ("put_file", "media/2026-12-15/recent1.mp4"))
+        self.assertEqual(calls[1], ("put_bytes", "index.html"))
+        self.assertEqual(sorted(k for op, k in calls if op == "delete"), ["media/2026-08-01/stale.mp4", "thumbs/old1.jpg"])
+
+        uploaded_html = fake_r2.put_bytes.call_args.args[1].decode("utf-8")
+        data = _page_data(uploaded_html)
+        self.assertEqual([v["date"] for v in data["visits"]], ["2026-12-15"])
+        self.assertNotIn("old1.jpg", uploaded_html)
+
+    def test_sigv4_signs_headers_deterministically(self) -> None:
+        from datetime import datetime, timezone
+        from birdfy.publish import R2Client
+
+        client = R2Client(
+            endpoint="https://acct.eu.r2.cloudflarestorage.com",
+            bucket="birdfy-dashboard",
+            access_key_id="AKIAEXAMPLE",
+            secret_access_key="SECRETEXAMPLE",
+        )
+        headers = client._signed_headers(
+            "GET",
+            "/birdfy-dashboard",
+            [("list-type", "2")],
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            now=datetime(2026, 12, 16, 10, 0, 0, tzinfo=timezone.utc),
+        )
+        self.assertEqual(headers["X-Amz-Date"], "20261216T100000Z")
+        self.assertIn("Credential=AKIAEXAMPLE/20261216/auto/s3/aws4_request", headers["Authorization"])
+        self.assertIn("SignedHeaders=host;x-amz-content-sha256;x-amz-date", headers["Authorization"])
+
+
 if __name__ == "__main__":
     unittest.main()
