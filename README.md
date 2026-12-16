@@ -116,6 +116,8 @@ Share the dashboard securely over HTTPS without exposing your home network:
 
 Only `index.html`, `thumbs/`, and bird `media/` within the retention window are uploaded; SQLite, CSV/JSON exports, and `.birdfy-session.json` remain strictly local.
 
+After a successful publish, Birdfy records verified media in `data/.birdfy-verified-media.json`. Repeat publishes skip reading those files while their identity, size, timestamps, and R2 ETag still match. Delete the cache to force a fresh checksum comparison. A dry run reads the cache without updating it.
+
 ## Automatic Hourly Sync
 
 ### macOS (`launchd`)

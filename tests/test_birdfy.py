@@ -4,6 +4,7 @@ import base64
 import contextlib
 import io
 import json
+import os
 import sqlite3
 import struct
 import tempfile
@@ -329,6 +330,63 @@ class TestR2Publish(unittest.TestCase):
     def tearDown(self) -> None:
         self.store.close()
         self._tmp.cleanup()
+
+    def test_repeat_publish_reuses_only_verified_media_with_matching_etag_and_file(self) -> None:
+        from birdfy import publish
+
+        video = self.root / "media" / "visit.mp4"
+        video.parent.mkdir()
+        video.write_bytes(b"clip")
+        self.store.upsert_events("SN1", [_bird_event("a", BASE_ALERT_MS, "Bird")], tz_name="UTC")
+        self.store.update_event_media("SN1", "a", video_path=str(video))
+        remote = {"size": 4, "etag": publish._md5_hex(b"clip")}
+        r2 = mock.MagicMock()
+        r2.list_objects.return_value = {"media/visit.mp4": remote}
+
+        def run(dry_run=False):
+            return publish.publish_to_r2(self.store, self.root, r2, retention_days=0, dry_run=dry_run)
+
+        with mock.patch.object(publish, "_file_md5_hex", wraps=publish._file_md5_hex) as digest:
+            self.assertEqual(run(dry_run=True)["media_skipped"], 1)
+            digest.assert_called_once_with(video)
+            digest.reset_mock()
+            self.assertEqual(run()["media_skipped"], 1)
+            digest.assert_called_once_with(video)
+            digest.reset_mock()
+            self.assertEqual(run()["media_skipped"], 1)
+            digest.assert_not_called()
+
+            remote["etag"] = publish._md5_hex(b"diff")
+            self.assertEqual(run(dry_run=True)["media_uploaded"], 1)
+            remote["etag"] = publish._md5_hex(b"clip")
+            previous = video.stat()
+            replacement = video.with_suffix(".part")
+            replacement.write_bytes(b"edit")
+            os.utime(replacement, ns=(previous.st_atime_ns, previous.st_mtime_ns))
+            replacement.replace(video)
+            self.assertEqual(run()["media_uploaded"], 1)
+            r2.put_file.assert_called_once_with("media/visit.mp4", video, "private, max-age=86400")
+
+    def test_publish_recovers_from_corrupt_cache_and_detects_an_in_place_edit(self) -> None:
+        from birdfy.publish import _md5_hex, publish_to_r2
+
+        photo = self.root / "media" / "visit.jpg"
+        photo.parent.mkdir()
+        photo.write_bytes(b"orig")
+        self.store.upsert_events("SN1", [_bird_event("a", BASE_ALERT_MS, "Bird")], tz_name="UTC")
+        self.store.update_event_media("SN1", "a", pic_path=str(photo))
+        r2 = mock.MagicMock()
+        r2.list_objects.return_value = {"media/visit.jpg": {"size": 4, "etag": _md5_hex(b"orig")}}
+        cache = self.root / ".birdfy-verified-media.json"
+        cache.write_bytes(b"{")
+        self.assertEqual(publish_to_r2(self.store, self.root, r2, retention_days=0)["media_skipped"], 1)
+        self.assertIn("media/visit.jpg", json.loads(cache.read_bytes()))
+
+        previous = photo.stat()
+        photo.write_bytes(b"edit")
+        os.utime(photo, ns=(previous.st_atime_ns, previous.st_mtime_ns))
+        self.assertEqual(publish_to_r2(self.store, self.root, r2, retention_days=0)["media_uploaded"], 1)
+        self.assertEqual(json.loads(cache.read_bytes()), {})
 
     def test_publish_filters_by_retention_allowlists_media_and_prunes_stale(self) -> None:
         from datetime import date, datetime, timezone

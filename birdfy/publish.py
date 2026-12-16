@@ -43,6 +43,25 @@ def _file_md5_hex(path: Path) -> str:
     return h.hexdigest()
 
 
+def _load_verified_media(path: Path) -> dict[str, list[int | str]]:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _save_verified_media(path: Path, verified: dict[str, list[int | str]]) -> None:
+    try:
+        with tempfile.TemporaryDirectory(dir=path.parent) as tmp:
+            temp_path = Path(tmp) / path.name
+            temp_path.write_text(json.dumps(verified), encoding="utf-8")
+            temp_path.replace(path)
+    except OSError:
+        # The cache is optional, including when the archive runs out of space.
+        pass
+
+
 def _hmac_sha256(key: bytes, msg: str) -> bytes:
     return hmac.new(key, msg.encode("utf-8"), hashlib.sha256).digest()
 
@@ -374,14 +393,25 @@ def publish_to_r2(
             "Refusing to overwrite a populated R2 bucket from an empty archive or missing local media directory."
         )
 
+    cache_path = Path(out_dir) / ".birdfy-verified-media.json"
+    cached = _load_verified_media(cache_path)
+    verified: dict[str, list[int | str]] = {}
     to_upload: list[tuple[str, Path]] = []
     skipped = 0
     for key, local_path in sorted(media_files.items()):
-        local_size = local_path.stat().st_size
+        stat = local_path.stat()
         existing = remote.get(key)
-        if existing and existing["size"] == local_size:
+        if existing and existing["size"] == stat.st_size:
             remote_etag = existing.get("etag", "")
-            if not remote_etag or "-" in remote_etag or remote_etag == _file_md5_hex(local_path):
+            if not remote_etag or "-" in remote_etag:
+                skipped += 1
+                continue
+            # Atomic replacements can preserve both the size and modification time.
+            fingerprint: list[int | str] = [
+                stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns, remote_etag,
+            ]
+            if cached.get(key) == fingerprint or remote_etag == _file_md5_hex(local_path):
+                verified[key] = fingerprint
                 skipped += 1
                 continue
         to_upload.append((key, local_path))
@@ -421,6 +451,9 @@ def publish_to_r2(
             futures = {pool.submit(r2_client.delete_object, key): key for key in to_delete}
             for fut in as_completed(futures):
                 fut.result()
+
+    if verified != cached:
+        _save_verified_media(cache_path, verified)
 
     return {
         "media_uploaded": len(to_upload),
