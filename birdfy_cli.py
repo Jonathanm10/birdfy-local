@@ -70,6 +70,15 @@ def cmd_import_ls(args: argparse.Namespace) -> None:
     print(f"Imported session for userID={user_info.get('userID')} region={user_info.get('region')} -> {out}")
 
 
+def _write_dashboard(store: BirdfyStore, args: argparse.Namespace) -> Path:
+    return build_dashboard_html(
+        store.summary_stats(lang=args.lang),
+        Path(args.out_dir) / "dashboard.html",
+        lang=args.lang,
+        visits=store.dashboard_visits(lang=args.lang),
+    )
+
+
 def cmd_sync(args: argparse.Namespace) -> None:
     ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     print(f"[{ts}] Starting Birdfy sync (lang={args.lang})...")
@@ -118,8 +127,7 @@ def cmd_sync(args: argparse.Namespace) -> None:
             )
 
         csv_path, json_path = store.export_csv_and_json(args.out_dir)
-        stats = store.summary_stats(lang=args.lang)
-        dash_path = build_dashboard_html(stats, Path(args.out_dir) / "dashboard.html", lang=args.lang)
+        dash_path = _write_dashboard(store, args)
         print(f"Exported: {csv_path}, {json_path}")
         print(f"Dashboard: {dash_path}")
     finally:
@@ -138,8 +146,7 @@ def cmd_stats(args: argparse.Namespace) -> None:
 def cmd_dashboard(args: argparse.Namespace) -> None:
     store = BirdfyStore(args.db)
     try:
-        stats = store.summary_stats(lang=args.lang)
-        dash_path = build_dashboard_html(stats, Path(args.out_dir) / "dashboard.html", lang=args.lang)
+        dash_path = _write_dashboard(store, args)
         print(f"Dashboard rebuilt: {dash_path}")
     finally:
         store.close()
@@ -160,8 +167,7 @@ def cmd_download(args: argparse.Namespace) -> None:
         )
         print(json.dumps(mres, indent=2))
         if not args.no_dashboard:
-            stats = store.summary_stats(lang=args.lang)
-            dash_path = build_dashboard_html(stats, Path(args.out_dir) / "dashboard.html", lang=args.lang)
+            dash_path = _write_dashboard(store, args)
             print(f"Dashboard updated: {dash_path}")
     finally:
         store.close()

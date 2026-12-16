@@ -1,15 +1,36 @@
 from __future__ import annotations
 
 import base64
+import contextlib
+import io
 import json
+import sqlite3
 import struct
 import tempfile
 import unittest
+from argparse import Namespace
+from datetime import datetime, timezone
 from pathlib import Path
+from unittest import mock
 
+import birdfy_cli
 from birdfy.client import _XXTEA_DELTA, _to_bytes, _to_uint32_list, sign_nvs1, xxtea_decrypt_b64
 from birdfy.dashboard import build_dashboard_html
-from birdfy.store import BirdfyStore, parse_event_ai
+from birdfy.store import BirdfyStore, first_frame_bird_box, parse_event_ai
+
+BASE_ALERT_MS = int(datetime(2026, 12, 15, 10, tzinfo=timezone.utc).timestamp() * 1000)
+
+
+def _bird_event(alarm_id: str, alert_ms: int, species: str, frames: dict | None = None) -> dict:
+    labels = frames or {
+        "1": [{"name": "bird", "objects": [{"desc": species, "confidence": 80, "track": "1", "left": 0.2, "top": 0.3, "width": 0.3, "height": 0.4}]}]
+    }
+    return {"alarmId": alarm_id, "alertTime": alert_ms, "description": json.dumps({"aiLabels": labels})}
+
+
+def _page_data(html: str) -> dict:
+    start = html.index("const DATA = ") + len("const DATA = ")
+    return json.loads(html[start : html.index(";\n</script>", start)])
 
 
 def _xxtea_encrypt_b64(plaintext: str, key_str: str) -> str:
@@ -141,6 +162,152 @@ class TestEventParsingAndStore(unittest.TestCase):
                 self.assertIn("Feeder Activity", dash_en.read_text(encoding="utf-8"))
             finally:
                 store.close()
+
+
+class TestDashboardDayView(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        self.store = BirdfyStore(self.root / "birdfy.db")
+        self.addCleanup(self._tmp.cleanup)
+        self.addCleanup(self.store.close)
+
+    def _build(self, lang: str = "fr", **kwargs) -> tuple[str, dict]:
+        out = build_dashboard_html(self.store.summary_stats(lang=lang), self.root / "dashboard.html", lang=lang, **kwargs)
+        html = out.read_text(encoding="utf-8")
+        return html, _page_data(html)
+
+    def test_visits_are_every_bird_event_newest_first_in_local_time(self) -> None:
+        self.store.upsert_taxonomy(
+            [{"name": "Great Tit", "localizedKey": "sp_gt"}], {"sp_gt": "Mésange charbonnière"}, lang="fr"
+        )
+        perched = {
+            "9": [{"name": "bird", "objects": [
+                {"desc": "Bird", "track": "2", "left": 0.0, "top": 0.0, "width": 0.9, "height": 0.9},
+                {"desc": "Great Tit", "track": "1", "left": 0.2, "top": 0.3, "width": 0.3, "height": 0.4},
+            ]}],
+            "10": [{"name": "bird", "objects": [{"desc": "Great Tit", "track": "1", "left": 0.22, "top": 0.3, "width": 0.3, "height": 0.4}]}],
+        }
+        self.store.upsert_events(
+            "SN1",
+            [
+                _bird_event("a", BASE_ALERT_MS, "Great Tit", perched),
+                {"alarmId": "b", "alertTime": BASE_ALERT_MS + 60_000, "description": "{}"},
+                _bird_event("c", BASE_ALERT_MS + 120_000, "Bird", {"1": [{"name": "bird", "objects": []}]}),
+            ],
+            tz_name="Europe/Paris",
+        )
+
+        visits = self.store.dashboard_visits(lang="fr")
+
+        self.assertEqual([(v["date"], v["time"]) for v in visits], [("2026-12-15", "11:02"), ("2026-12-15", "11:00")])
+        generic, great_tit = visits
+        self.assertEqual(generic["species"], "Oiseau non identifié")
+        self.assertTrue(generic["generic"])
+        self.assertIsNone(generic["box"])
+        self.assertEqual(great_tit["species"], "Mésange charbonnière")
+        self.assertFalse(great_tit["generic"])
+        self.assertEqual(great_tit["tracks"], 2)
+        self.assertEqual(great_tit["box"], {"x": 0.2, "y": 0.3, "w": 0.3, "h": 0.4, "steady": True})
+        self.assertEqual((great_tit["thumb_path"], great_tit["pic_path"], great_tit["video_path"]), (None, None, None))
+
+    def test_visits_prefer_french_names_kept_by_an_older_database(self) -> None:
+        db = self.root / "legacy.db"
+        conn = sqlite3.connect(db)
+        conn.execute(
+            "CREATE TABLE species_taxonomy (name_en TEXT PRIMARY KEY, tag_id INTEGER, tag_key TEXT,"
+            " localized_key TEXT, name_fr TEXT, wiki_url TEXT, cover_url TEXT)"
+        )
+        conn.execute("INSERT INTO species_taxonomy (name_en, localized_key, name_fr) VALUES ('Great Tit', 'sp_gt', 'Mésange charbonnière')")
+        conn.commit()
+        conn.close()
+        legacy = BirdfyStore(db)
+        self.addCleanup(legacy.close)
+        legacy.upsert_taxonomy([{"name": "Great Tit", "localizedKey": "sp_gt"}], {"sp_gt": "Great Tit"}, lang="en")
+        legacy.upsert_events("SN1", [_bird_event("a", BASE_ALERT_MS, "Great Tit")], tz_name="UTC")
+
+        self.assertEqual(legacy.dashboard_visits(lang="fr")[0]["species"], "Mésange charbonnière")
+        self.assertEqual(legacy.dashboard_visits(lang="en")[0]["species"], "Great Tit")
+
+    def test_box_is_none_unless_the_first_frame_has_a_fractional_bird_box(self) -> None:
+        def raw(labels: object) -> str:
+            return json.dumps({"description": json.dumps({"aiLabels": labels})})
+
+        pixels = {"1": [{"name": "bird", "objects": [{"desc": "Great Tit", "left": 120, "top": 80, "width": 300, "height": 200}]}]}
+        squirrel = {"1": [{"name": "squirrel", "objects": [{"left": 0.1, "top": 0.1, "width": 0.2, "height": 0.2}]}]}
+        for raw_json in ["not json", "[]", raw("labels"), raw({"first": []}), raw(pixels), raw(squirrel), raw({})]:
+            with self.subTest(raw_json=raw_json):
+                self.assertIsNone(first_frame_bird_box(raw_json, "Great Tit"))
+
+    def test_page_embeds_every_visit_with_media_relative_to_the_page(self) -> None:
+        visits = 60
+        self.store.upsert_events(
+            "SN1", [_bird_event(f"e{i:02}", BASE_ALERT_MS + i * 60_000, "Great Tit") for i in range(visits)], tz_name="UTC"
+        )
+        archived = self.root / "archived"
+        archived.mkdir()
+        (self.root / "thumbs").symlink_to(archived, target_is_directory=True)
+        photo = self.root / "thumbs" / "great tit.jpg"
+        clip = self.root / "media" / "2026-12-15" / "clip.mp4"
+        for f in (photo, clip):
+            f.parent.mkdir(parents=True, exist_ok=True)
+            f.write_bytes(b"x")
+        self.store.update_event_media("SN1", "e59", thumb_path=str(photo), pic_path=str(photo))
+        self.store.update_event_media("SN1", "e58", video_path=str(clip))
+        self.store.update_event_media("SN1", "e57", pic_path=str(self.root / "media" / "gone.jpg"))
+
+        html, data = self._build(visits=self.store.dashboard_visits(lang="fr"))
+
+        self.assertEqual(len(data["visits"]), visits)
+        with_photo, video_only, missing = data["visits"][:3]
+        self.assertEqual((with_photo["thumb"], with_photo["pic"]), ("thumbs/great%20tit.jpg", "thumbs/great%20tit.jpg"))
+        self.assertEqual((video_only["thumb"], video_only["pic"], video_only["video"]), (None, None, "media/2026-12-15/clip.mp4"))
+        self.assertEqual((missing["thumb"], missing["pic"], missing["video"]), (None, None, None))
+        self.assertNotIn(str(self.root), html)
+        self.assertNotIn("proto-picker", html)
+
+    def test_page_escapes_species_names(self) -> None:
+        hostile = "</script><img src=x onerror=alert(1)>"
+        visit = {"date": "2026-12-15", "time": "11:00", "species": hostile, "generic": False, "tracks": 1, "box": None,
+                 "thumb_path": None, "pic_path": None, "video_path": None}
+
+        html, data = self._build(visits=[visit])
+
+        self.assertNotIn("<img src=x", html)
+        self.assertEqual(data["visits"][0]["species"], hostile)
+
+    def test_page_builds_without_any_event_in_both_languages(self) -> None:
+        for lang, toggle in (("fr", "Statistiques et galerie"), ("en", "Statistics and gallery")):
+            with self.subTest(lang=lang):
+                html, data = self._build(lang=lang, visits=self.store.dashboard_visits(lang=lang))
+                self.assertIn(toggle, html)
+                self.assertEqual((data["lang"], data["visits"]), (lang, []))
+        _, data = self._build()
+        self.assertEqual(data["visits"], [])
+
+    def test_every_cli_command_that_writes_the_dashboard_includes_the_day_view(self) -> None:
+        events = [_bird_event("a", BASE_ALERT_MS, "Great Tit")]
+        self.store.upsert_events("SN1", events, tz_name="UTC")
+        client = mock.MagicMock(default_region="eu")
+        client.list_devices.return_value = [{"serialNumber": "SN1", "timezone": "UTC"}]
+        client.fetch_species_translations.return_value = {}
+        client.get_tag_list.return_value = []
+        client.iter_events.side_effect = lambda *a, **k: iter(events)
+        common = {"session": "unused", "db": str(self.root / "birdfy.db"), "out_dir": str(self.root), "lang": "fr"}
+        commands = {
+            "dashboard": (birdfy_cli.cmd_dashboard, {}),
+            "download": (birdfy_cli.cmd_download, {"type": "both", "include_non_birds": False, "limit": None, "no_dashboard": False}),
+            "sync": (birdfy_cli.cmd_sync, {"max_pages": 1, "media": "none", "media_limit": None, "include_non_birds": False}),
+        }
+        for name, (command, extra) in commands.items():
+            with self.subTest(command=name):
+                (self.root / "dashboard.html").unlink(missing_ok=True)
+                with mock.patch.object(birdfy_cli, "BirdfyClient", return_value=client), \
+                        mock.patch.object(birdfy_cli, "sync_media", return_value={}), \
+                        contextlib.redirect_stdout(io.StringIO()):
+                    command(Namespace(**common, **extra))
+                data = _page_data((self.root / "dashboard.html").read_text(encoding="utf-8"))
+                self.assertEqual([v["time"] for v in data["visits"]], ["10:00"])
 
 
 if __name__ == "__main__":

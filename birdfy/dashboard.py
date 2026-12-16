@@ -2,9 +2,14 @@ from __future__ import annotations
 
 import html as html_lib
 import json
+import os
 from datetime import date, timedelta
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
+
+CARNET_CSS = Path(__file__).with_name("carnet.css")
+CARNET_JS = Path(__file__).with_name("carnet.js")
 
 UI_STRINGS: dict[str, dict[str, str]] = {
     "en": {
@@ -32,6 +37,7 @@ UI_STRINGS: dict[str, dict[str, str]] = {
         "play_video": "▶ Play video",
         "show_photo": "Show photo",
         "close": "Close",
+        "stats_toggle": "Statistics and gallery",
     },
     "fr": {
         "page_title": "Birdfy — Tableau de bord",
@@ -58,8 +64,25 @@ UI_STRINGS: dict[str, dict[str, str]] = {
         "play_video": "▶ Lire la vidéo",
         "show_photo": "Voir la photo",
         "close": "Fermer",
+        "stats_toggle": "Statistiques et galerie",
     },
 }
+
+
+def _media_url(path: str | None, page_dir: Path) -> str | None:
+    if not path or not Path(path).is_file():
+        return None
+    return quote(Path(os.path.relpath(path, page_dir)).as_posix())
+
+
+def _script_json(value: Any) -> str:
+    """JSON safe to inline in a <script>: no string in it can close the element or open an HTML comment."""
+    return (
+        json.dumps(value, ensure_ascii=False)
+        .replace("<", "\\u003c")
+        .replace(">", "\\u003e")
+        .replace("&", "\\u0026")
+    )
 
 
 def build_dashboard_html(
@@ -68,8 +91,9 @@ def build_dashboard_html(
     lang: str = "en",
     gallery_limit: int = 24,
     initial_visible: int = 9,
+    visits: list[dict[str, Any]] | None = None,
 ) -> Path:
-    """Generate a self-contained HTML dashboard with charts and local photo/video gallery."""
+    """Generate a self-contained HTML dashboard: the day view of `visits`, then charts and the photo/video gallery."""
     out = Path(out_path)
     out.parent.mkdir(parents=True, exist_ok=True)
     ui = UI_STRINGS.get(lang, UI_STRINGS["en"])
@@ -116,7 +140,18 @@ def build_dashboard_html(
         h_min, h_max = 6, 18
     hours = list(range(h_min, h_max + 1))
 
-    gallery_items = (stats.get("gallery") or [])[:gallery_limit]
+    gallery_items = []
+    for item in (stats.get("gallery") or [])[:gallery_limit]:
+        thumb_url = _media_url(item["thumb_path"], out.parent)
+        if thumb_url:
+            gallery_items.append(
+                {
+                    **item,
+                    "thumb_url": thumb_url,
+                    "pic_url": _media_url(item.get("local_pic_path"), out.parent) or thumb_url,
+                    "video_url": _media_url(item.get("local_video_path"), out.parent),
+                }
+            )
     gallery_species_present: list[str] = []
     for item in gallery_items:
         sp = item["species_local"]
@@ -144,11 +179,11 @@ def build_dashboard_html(
         sp = item["species_local"]
         dot_c = color_map.get(sp, "var(--c1)")
         dt_short = item["alert_iso_local"][5:16].replace("T", " ")
-        thumb_src = html_lib.escape(item["thumb_path"])
-        pic_src = html_lib.escape(item.get("local_pic_path") or item["thumb_path"])
-        vid_src = html_lib.escape(item.get("local_video_path") or "") if item.get("has_video") else ""
+        thumb_src = html_lib.escape(item["thumb_url"])
+        pic_src = html_lib.escape(item["pic_url"])
+        vid_src = html_lib.escape(item["video_url"] or "")
         hidden_cls = " extra-hidden" if idx >= initial_visible else ""
-        vid_badge = '<span class="vid-badge">▶ MP4</span>' if item.get("has_video") else ""
+        vid_badge = '<span class="vid-badge">▶ MP4</span>' if item["video_url"] else ""
         multi_badge = (
             f'<span class="multi-badge">×{item["track_count"]}</span>'
             if (item.get("track_count") or 0) > 1
@@ -198,6 +233,21 @@ def build_dashboard_html(
 
     stats_for_js = {k: v for k, v in stats.items() if k != "gallery"}
     payload = {
+        "lang": html_lang,
+        "visits": [
+            {
+                "date": v["date"],
+                "time": v["time"],
+                "species": v["species"],
+                "generic": v["generic"],
+                "tracks": v["tracks"],
+                "box": v["box"],
+                "thumb": _media_url(v["thumb_path"], out.parent),
+                "pic": _media_url(v["pic_path"], out.parent),
+                "video": _media_url(v["video_path"], out.parent),
+            }
+            for v in visits or []
+        ],
         "ui": ui,
         "stats": stats_for_js,
         "species_order": species_order,
@@ -212,11 +262,15 @@ def build_dashboard_html(
 <html lang="{html_lang}">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+<meta name="theme-color" media="(prefers-color-scheme: light)" content="#faf8f0">
+<meta name="theme-color" media="(prefers-color-scheme: dark)" content="#1a1d18">
+<meta name="color-scheme" content="light dark">
+<link rel="icon" href="data:,">
 <title>{html_lib.escape(ui["page_title"])}</title>
 <style>
+{CARNET_CSS.read_text(encoding="utf-8")}
   :root {{
-    color-scheme: light dark;
     --card-fallback: rgba(127, 127, 127, 0.07);
     --border-fallback: rgba(127, 127, 127, 0.22);
     --muted-fallback: #71717a;
@@ -227,12 +281,7 @@ def build_dashboard_html(
     --c5: var(--chart-5, #ef4444);
     --c6: var(--chart-6, #10b981);
   }}
-  * {{ box-sizing: border-box; }}
-  html, body {{
-    margin: 0;
-    padding: 0;
-    font-family: var(--font-sans, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif);
-    color: var(--foreground, inherit);
+  .stats {{
     font-size: 13px;
     line-height: 1.45;
   }}
@@ -296,14 +345,14 @@ def build_dashboard_html(
     gap: 8px;
     flex-wrap: wrap;
   }}
-  .legend {{
+  .stats .legend {{
     display: flex;
     flex-wrap: wrap;
     gap: 10px;
     font-size: 11px;
     color: var(--muted-foreground, var(--muted-fallback));
   }}
-  .legend-item {{
+  .stats .legend-item {{
     display: inline-flex;
     align-items: center;
     gap: 5px;
@@ -577,7 +626,11 @@ def build_dashboard_html(
 </style>
 </head>
 <body>
-<div class="wrap">
+<div id="stage">
+<main class="day carnet" id="carnet"{" hidden" if visits is None else ""}></main>
+<details class="stats-panel"{" open" if visits is None else ""}>
+<summary><span>{html_lib.escape(ui["stats_toggle"])}</span><svg aria-hidden="true" width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="m9 5 7 7-7 7"/></svg></summary>
+<div class="wrap stats">
   <div class="header-row">
     <strong style="font-size:15px;">{html_lib.escape(ui["header_title"])}</strong>
     <span class="header-sub" id="date-range"></span>
@@ -610,6 +663,27 @@ def build_dashboard_html(
 
   {gallery_section_html}
 </div>
+</details>
+</div>
+
+<div class="vw" id="viewer" aria-hidden="true">
+  <div class="vw-backdrop" data-vw="close"></div>
+  <figure class="vw-panel" role="dialog" aria-modal="true" aria-label="Capture">
+    <div class="vw-media" id="vw-media"></div>
+    <figcaption class="vw-bar">
+      <div class="vw-title">
+        <span class="vw-name" id="vw-name"></span>
+        <span class="vw-when" id="vw-when"></span>
+      </div>
+      <div class="vw-actions">
+        <button class="vw-btn" data-vw="newer" id="vw-newer">←</button>
+        <button class="vw-btn" data-vw="older" id="vw-older">→</button>
+        <button class="vw-btn" data-vw="mode" id="vw-mode"></button>
+        <button class="vw-btn" data-vw="close" id="vw-close">✕</button>
+      </div>
+    </figcaption>
+  </figure>
+</div>
 <div class="tooltip" id="tooltip"></div>
 <div class="lightbox" id="lightbox">
   <div class="lightbox-inner">
@@ -625,7 +699,13 @@ def build_dashboard_html(
 </div>
 
 <script>
-const DATA = {json.dumps(payload, ensure_ascii=False)};
+const DATA = {_script_json(payload)};
+</script>
+<script>
+{CARNET_JS.read_text(encoding="utf-8")}
+</script>
+<script>
+const esc = s => String(s).replace(/[&<>"']/g, c => ({{ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }}[c]));
 const UI = DATA.ui;
 const COLORS = ['var(--c1)', 'var(--c2)', 'var(--c4)', 'var(--c5)', 'var(--c3)', 'var(--c6)'];
 const speciesColor = {{}};
@@ -662,7 +742,7 @@ document.getElementById('kpis').innerHTML = kpis.map(k => `
 `).join('');
 
 document.getElementById('daily-legend').innerHTML = DATA.species_order.map(sp => `
-  <span class="legend-item"><span class="dot" style="background:${{speciesColor[sp]}}"></span>${{sp}}</span>
+  <span class="legend-item"><span class="dot" style="background:${{speciesColor[sp]}}"></span>${{esc(sp)}}</span>
 `).join('');
 
 const tooltip = document.getElementById('tooltip');
@@ -704,7 +784,7 @@ function renderStackedBars(containerId, labels, seriesMap, order, formatX, tipTi
     order.forEach(sp => {{
       const v = seriesMap[sp][idx] || 0;
       if (v <= 0) return;
-      breakdown.push(`${{sp}}: <b>${{v}}</b>`);
+      breakdown.push(`${{esc(sp)}}: <b>${{v}}</b>`);
       const h = (v / yMax) * plotH;
       const y = padT + plotH - ((cum + v) / yMax) * plotH;
       svg += `<rect x="${{x}}" y="${{y}}" width="${{barW}}" height="${{h}}" rx="2" fill="${{speciesColor[sp]}}"/>`;
@@ -719,7 +799,7 @@ function renderStackedBars(containerId, labels, seriesMap, order, formatX, tipTi
       svg += `<text class="axis-text" x="${{cx}}" y="${{H - 7}}" text-anchor="middle">${{formatX(lbl)}}</text>`;
     }}
     const tip = `<div><b>${{tipTitleFn(lbl)}}</b> (${{totals[idx]}})</div>` + (breakdown.length ? breakdown.join('<br>') : UI.no_visits);
-    svg += `<rect x="${{padL + idx * slot}}" y="${{padT}}" width="${{slot}}" height="${{plotH}}" fill="transparent" class="hover-col" data-tip="${{tip.replace(/"/g, '&quot;')}}"/>`;
+    svg += `<rect x="${{padL + idx * slot}}" y="${{padT}}" width="${{slot}}" height="${{plotH}}" fill="transparent" class="hover-col" data-tip="${{esc(tip)}}"/>`;
   }});
 
   svg += `</svg>`;
@@ -740,7 +820,7 @@ document.getElementById('species-list').innerHTML = S.by_species.map(sp => {{
   return `
     <div class="sp-row">
       <div class="sp-head">
-        <span class="sp-name"><span class="dot" style="background:${{color}}"></span>${{sp.species_local}}</span>
+        <span class="sp-name"><span class="dot" style="background:${{color}}"></span>${{esc(sp.species_local)}}</span>
         <span class="sp-meta">${{sp.visits}} (${{pct}}%)</span>
       </div>
       <div class="sp-bar-bg">
@@ -812,10 +892,10 @@ let showingVideo = false;
 
 function renderLightboxBody() {{
   if (!currentCard) return;
-  const imgSrc = currentCard.querySelector('img')?.getAttribute('src') || currentCard.dataset.pic;
+  const imgSrc = currentCard.dataset.pic;
   const vidSrc = currentCard.dataset.video;
   if (showingVideo && vidSrc) {{
-    lbBody.innerHTML = `<video controls autoplay playsinline src="file://${{vidSrc}}"></video>`;
+    lbBody.innerHTML = `<video controls autoplay playsinline src="${{vidSrc}}"></video>`;
     lbMode.textContent = UI.show_photo;
   }} else {{
     lbBody.innerHTML = `<img src="${{imgSrc}}" alt="">`;
