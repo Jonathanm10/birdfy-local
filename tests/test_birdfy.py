@@ -216,9 +216,10 @@ class TestDashboardDayView(unittest.TestCase):
             self.store.upsert_taxonomy(tags, {"sp_gt": label}, lang=lang)
             self.store.upsert_events("SN1", [_bird_event(str(i), BASE_ALERT_MS + i * 60_000, "Great Tit")], tz_name="UTC")
 
-        _, page = self._build(lang="en", visits=self.store.dashboard_visits(lang="en"))
-        self.assertEqual(len(page["visits"]), 2)
-        self.assertEqual({(v["speciesId"], v["species"]) for v in page["visits"]}, {("Great Tit", "Great Tit")})
+        for lang, label in [("en", "Great Tit"), ("fr", "Mésange charbonnière")]:
+            with self.subTest(lang=lang):
+                _, page = self._build(lang=lang, visits=self.store.dashboard_visits(lang=lang))
+                self.assertEqual([(v["speciesId"], v["species"]) for v in page["visits"]], [("Great Tit", label)] * 2)
 
     def test_visits_prefer_french_names_kept_by_an_older_database(self) -> None:
         db = self.root / "legacy.db"

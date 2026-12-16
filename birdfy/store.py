@@ -724,15 +724,17 @@ class BirdfyStore:
         visits = []
         for r in rows:
             species_id = r["primary_species_en"] or "Bird"
-            label = species_id if lang == "en" else r["species"]
+            if lang != "en" and r["species"] and r["species"] != species_id:
+                labels.setdefault(species_id, r["species"])
             visits.append({
                 "date": r["local_date"],
                 "time": r["local_time"],
                 "species_id": species_id,
-                "species": labels.setdefault(species_id, label),
                 "box": first_frame_bird_box(r["raw_json"], r["primary_species_en"]),
                 "thumb_path": r["local_thumb_path"],
                 "pic_path": r["local_pic_path"],
                 "video_path": r["local_video_path"],
             })
+        for visit in visits:
+            visit["species"] = labels.get(visit["species_id"], visit["species_id"])
         return visits
