@@ -4,6 +4,7 @@ import csv
 import json
 import math
 import sqlite3
+import time
 from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
@@ -59,9 +60,16 @@ CREATE TABLE IF NOT EXISTS events (
     local_pic_path TEXT,
     local_thumb_path TEXT,
     local_video_path TEXT,
+    media_unavailable TEXT,
+    bird_box_json TEXT,
     candidates_json TEXT,
     raw_json TEXT NOT NULL,
     PRIMARY KEY (serial_number, alarm_id)
+);
+
+CREATE TABLE IF NOT EXISTS sync_meta (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS event_species (
@@ -77,6 +85,7 @@ CREATE TABLE IF NOT EXISTS event_species (
 );
 
 CREATE INDEX IF NOT EXISTS idx_events_time ON events (alert_time_ms DESC);
+CREATE INDEX IF NOT EXISTS idx_events_sn_time ON events (serial_number, alert_time_ms DESC);
 CREATE INDEX IF NOT EXISTS idx_events_date ON events (local_date);
 CREATE INDEX IF NOT EXISTS idx_events_species ON events (primary_species_en);
 """
@@ -218,16 +227,12 @@ def _bird_boxes(frame_groups: Any) -> list[dict[str, Any]]:
     return boxes
 
 
-def first_frame_bird_box(raw_json: str, species_en: str | None) -> dict[str, Any] | None:
+def first_frame_bird_box_from_desc(desc: dict[str, Any], species_en: str | None) -> dict[str, Any] | None:
     """Box of the bird in the saved photo, which is the event's first labelled frame, as fractions of the frame.
 
     `steady` means the same track stayed near its initial position in the next sighting.
     """
-    try:
-        raw_event = json.loads(raw_json)
-    except (TypeError, ValueError):
-        return None
-    labels = _event_description(raw_event).get("aiLabels") if isinstance(raw_event, dict) else None
+    labels = desc.get("aiLabels") if isinstance(desc, dict) else None
     if not isinstance(labels, dict):
         return None
     try:
@@ -249,6 +254,20 @@ def first_frame_bird_box(raw_json: str, species_en: str | None) -> dict[str, Any
         **{k: round(bird[k], 4) for k in ("x", "y", "w", "h")},
         "steady": later is not None and math.dist(centre(bird), centre(later)) < STEADY_MAX_SHIFT,
     }
+
+
+def first_frame_bird_box(raw_json: str, species_en: str | None) -> dict[str, Any] | None:
+    """Box of the bird in the saved photo, which is the event's first labelled frame, as fractions of the frame.
+
+    `steady` means the same track stayed near its initial position in the next sighting.
+    """
+    try:
+        raw_event = json.loads(raw_json)
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(raw_event, dict):
+        return None
+    return first_frame_bird_box_from_desc(_event_description(raw_event), species_en)
 
 
 def _resolve_tz(tz_name: str | None):
@@ -273,7 +292,7 @@ class BirdfyStore:
     def _migrate(self) -> None:
         # Backwards-compatible migrations for DBs created with earlier column names
         ev_cols = {row["name"] for row in self.conn.execute("PRAGMA table_info(events)").fetchall()}
-        for col in ("local_pic_path", "local_thumb_path", "local_video_path", "primary_species_local"):
+        for col in ("local_pic_path", "local_thumb_path", "local_video_path", "primary_species_local", "media_unavailable", "bird_box_json"):
             if col not in ev_cols:
                 self.conn.execute(f"ALTER TABLE events ADD COLUMN {col} TEXT")
         if "primary_species_fr" in ev_cols:
@@ -316,18 +335,35 @@ class BirdfyStore:
         pic_path: str | None = None,
         thumb_path: str | None = None,
         video_path: str | None = None,
+        media_unavailable: str | None = None,
+        update_unavailable: bool = False,
+        commit: bool = True,
     ) -> None:
-        self.conn.execute(
-            """
-            UPDATE events SET
-                local_pic_path = COALESCE(?, local_pic_path),
-                local_thumb_path = COALESCE(?, local_thumb_path),
-                local_video_path = COALESCE(?, local_video_path)
-            WHERE serial_number = ? AND alarm_id = ?
-            """,
-            (pic_path, thumb_path, video_path, serial_number, alarm_id),
-        )
-        self.conn.commit()
+        if update_unavailable:
+            self.conn.execute(
+                """
+                UPDATE events SET
+                    local_pic_path = COALESCE(?, local_pic_path),
+                    local_thumb_path = COALESCE(?, local_thumb_path),
+                    local_video_path = COALESCE(?, local_video_path),
+                    media_unavailable = ?
+                WHERE serial_number = ? AND alarm_id = ?
+                """,
+                (pic_path, thumb_path, video_path, media_unavailable, serial_number, alarm_id),
+            )
+        else:
+            self.conn.execute(
+                """
+                UPDATE events SET
+                    local_pic_path = COALESCE(?, local_pic_path),
+                    local_thumb_path = COALESCE(?, local_thumb_path),
+                    local_video_path = COALESCE(?, local_video_path)
+                WHERE serial_number = ? AND alarm_id = ?
+                """,
+                (pic_path, thumb_path, video_path, serial_number, alarm_id),
+            )
+        if commit:
+            self.conn.commit()
 
     def upsert_device(self, device: dict[str, Any]) -> None:
         now_iso = datetime.now(timezone.utc).isoformat()
@@ -403,12 +439,88 @@ class BirdfyStore:
             """,
             rows,
         )
+        if lang != "en":
+            self.conn.execute(
+                """
+                UPDATE events
+                SET primary_species_local = (
+                    SELECT name_local FROM species_taxonomy
+                    WHERE name_en = events.primary_species_en AND name_local != name_en
+                )
+                WHERE primary_species_en IN (
+                    SELECT name_en FROM species_taxonomy WHERE name_local != name_en
+                )
+                """
+            )
+            self.conn.execute(
+                """
+                UPDATE event_species
+                SET species_local = (
+                    SELECT name_local FROM species_taxonomy
+                    WHERE name_en = event_species.species_en AND name_local != name_en
+                )
+                WHERE species_en IN (
+                    SELECT name_en FROM species_taxonomy WHERE name_local != name_en
+                )
+                """
+            )
+        if count > 0 and (lang == "en" or bool(translations)):
+            self.conn.executemany(
+                "INSERT INTO sync_meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                [
+                    ("taxonomy_lang", lang),
+                    ("taxonomy_synced_at", str(int(time.time()))),
+                ],
+            )
+        else:
+            self.conn.execute("DELETE FROM sync_meta WHERE key IN ('taxonomy_lang', 'taxonomy_synced_at')")
         self.conn.commit()
         return count
+
+    def taxonomy_is_fresh(
+        self, lang: str = "en", max_age_seconds: int = 86400, now: float | None = None
+    ) -> bool:
+        meta = {
+            row["key"]: row["value"]
+            for row in self.conn.execute(
+                "SELECT key, value FROM sync_meta WHERE key IN ('taxonomy_lang', 'taxonomy_synced_at')"
+            ).fetchall()
+        }
+        if meta.get("taxonomy_lang") != lang:
+            return False
+        try:
+            synced_at = float(meta["taxonomy_synced_at"])
+        except (KeyError, ValueError):
+            return False
+        current = time.time() if now is None else now
+        if current < synced_at or (current - synced_at) >= max_age_seconds:
+            return False
+        return self.conn.execute("SELECT 1 FROM species_taxonomy LIMIT 1").fetchone() is not None
 
     def get_species_lookup(self) -> dict[str, str]:
         cur = self.conn.execute("SELECT name_en, name_local FROM species_taxonomy")
         return {row["name_en"]: (row["name_local"] or row["name_en"]) for row in cur.fetchall()}
+
+    def latest_event_time_ms(self, serial_number: str) -> int | None:
+        row = self.conn.execute(
+            "SELECT MAX(alert_time_ms) FROM events WHERE serial_number = ?",
+            (serial_number,),
+        ).fetchone()
+        return int(row[0]) if row and row[0] is not None else None
+
+    def device_backfill_complete(self, serial_number: str) -> bool:
+        row = self.conn.execute(
+            "SELECT value FROM sync_meta WHERE key = ?",
+            (f"events_backfill_complete:{serial_number}",),
+        ).fetchone()
+        return bool(row and row["value"] == "1")
+
+    def mark_device_backfill_complete(self, serial_number: str) -> None:
+        self.conn.execute(
+            "INSERT INTO sync_meta (key, value) VALUES (?, '1') ON CONFLICT(key) DO UPDATE SET value='1'",
+            (f"events_backfill_complete:{serial_number}",),
+        )
+        self.conn.commit()
 
     def upsert_events(
         self, serial_number: str, events: list[dict[str, Any]], tz_name: str | None = None
@@ -434,6 +546,12 @@ class BirdfyStore:
             if parsed["is_bird"]:
                 bird_events += 1
 
+            bird_box_json = (
+                json.dumps(first_frame_bird_box_from_desc(desc, primary_en), separators=(",", ":"))
+                if parsed["is_bird"]
+                else "null"
+            )
+
             self.conn.execute(
                 """
                 INSERT INTO events (
@@ -442,8 +560,8 @@ class BirdfyStore:
                     primary_species_en, primary_species_local, all_species_json,
                     max_confidence, avg_confidence, track_count, frame_count,
                     ai_status, video_mode, pic_key, record_dir, record_url,
-                    ai_record_dir, candidates_json, raw_json
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ai_record_dir, bird_box_json, candidates_json, raw_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(serial_number, alarm_id) DO UPDATE SET
                     alert_time_ms=excluded.alert_time_ms,
                     alert_iso_local=excluded.alert_iso_local,
@@ -464,6 +582,14 @@ class BirdfyStore:
                     record_dir=excluded.record_dir,
                     record_url=excluded.record_url,
                     ai_record_dir=excluded.ai_record_dir,
+                    media_unavailable=CASE
+                        WHEN events.pic_key IS NOT excluded.pic_key
+                          OR events.record_dir IS NOT excluded.record_dir
+                          OR events.record_url IS NOT excluded.record_url
+                        THEN NULL
+                        ELSE events.media_unavailable
+                    END,
+                    bird_box_json=excluded.bird_box_json,
                     candidates_json=excluded.candidates_json,
                     raw_json=excluded.raw_json
                 """,
@@ -490,6 +616,7 @@ class BirdfyStore:
                     desc.get("recordDir"),
                     desc.get("recordUrl"),
                     desc.get("aiRecordDir"),
+                    bird_box_json,
                     json.dumps(ev.get("candidates"), ensure_ascii=False)
                     if ev.get("candidates") is not None
                     else None,
@@ -722,37 +849,89 @@ class BirdfyStore:
             "gallery": gallery,
         }
 
-    def dashboard_visits(self, lang: str = "en") -> list[dict[str, Any]]:
+    def _backfill_missing_bird_boxes(self, since_date: str | None = None) -> dict[tuple[str, str], dict[str, Any] | None]:
+        params: list[Any] = []
+        date_clause = ""
+        if since_date:
+            date_clause = "AND local_date >= ?"
+            params.append(since_date)
+        rows = self.conn.execute(
+            f"""
+            SELECT serial_number, alarm_id, primary_species_en, raw_json
+            FROM events
+            WHERE is_bird = 1 AND bird_box_json IS NULL {date_clause}
+            """,
+            params,
+        ).fetchall()
+        if not rows:
+            return {}
+        computed: dict[tuple[str, str], dict[str, Any] | None] = {}
+        updates: list[tuple[str, str, str]] = []
+        for r in rows:
+            box = first_frame_bird_box(r["raw_json"], r["primary_species_en"])
+            key = (r["serial_number"], r["alarm_id"])
+            computed[key] = box
+            updates.append((json.dumps(box, separators=(",", ":")), r["serial_number"], r["alarm_id"]))
+        try:
+            self.conn.executemany(
+                "UPDATE events SET bird_box_json = ? WHERE serial_number = ? AND alarm_id = ? AND bird_box_json IS NULL",
+                updates,
+            )
+            self.conn.commit()
+        except sqlite3.OperationalError:
+            if self.conn.in_transaction:
+                self.conn.rollback()
+        return computed
+
+    def dashboard_visits(self, lang: str = "en", since_date: str | None = None) -> list[dict[str, Any]]:
         """Every bird visit, newest first, with its saved media paths, for the dashboard's day view."""
         fallback = GENERIC_FALLBACKS.get(lang, GENERIC_FALLBACKS["en"])["Bird"]
         tax_cols = {row["name"] for row in self.conn.execute("PRAGMA table_info(species_taxonomy)").fetchall()}
         # Databases from before name_local keep French names in name_fr, even after a later sync in English.
         preferred_french_name = "t.name_fr, " if lang == "fr" and "name_fr" in tax_cols else ""
+        params: list[Any] = []
+        date_clause = ""
+        if since_date:
+            date_clause = "AND e.local_date >= ?"
+            params.append(since_date)
         rows = self.conn.execute(
             f"""
             SELECT
+                e.serial_number, e.alarm_id,
                 e.local_date,
                 substr(e.alert_iso_local, 12, 5) AS local_time,
                 COALESCE({preferred_french_name}NULLIF(t.name_local, t.name_en), e.primary_species_local, e.primary_species_en) AS species,
-                e.primary_species_en, e.raw_json,
+                e.primary_species_en, e.bird_box_json,
                 e.local_thumb_path, e.local_pic_path, e.local_video_path
             FROM events e
             LEFT JOIN species_taxonomy t ON t.name_en = e.primary_species_en
-            WHERE e.is_bird = 1
+            WHERE e.is_bird = 1 {date_clause}
             ORDER BY e.alert_time_ms DESC, e.alarm_id DESC
-            """
-        )
+            """,
+            params,
+        ).fetchall()
+
+        backfilled: dict[tuple[str, str], dict[str, Any] | None] | None = None
         labels = {"Bird": fallback}
         visits = []
         for r in rows:
             species_id = r["primary_species_en"] or "Bird"
             if lang != "en" and r["species"] and r["species"] != species_id:
                 labels.setdefault(species_id, r["species"])
+            raw_box = r["bird_box_json"]
+            if raw_box is None:
+                if backfilled is None:
+                    backfilled = self._backfill_missing_bird_boxes(since_date=since_date)
+                box = backfilled.get((r["serial_number"], r["alarm_id"]))
+            elif raw_box == "null":
+                box = None
+            else:
+                box = json.loads(raw_box)
             visits.append({
                 "date": r["local_date"],
                 "time": r["local_time"],
                 "species_id": species_id,
-                "box": first_frame_bird_box(r["raw_json"], r["primary_species_en"]),
+                "box": box,
                 "thumb_path": r["local_thumb_path"],
                 "pic_path": r["local_pic_path"],
                 "video_path": r["local_video_path"],

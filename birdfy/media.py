@@ -2,30 +2,47 @@ from __future__ import annotations
 
 import shutil
 import subprocess
-import urllib.request
+import time
+import urllib.error
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any
 
 from birdfy.client import BirdfyClient
+from birdfy.http_pool import HTTPPool
 from birdfy.store import BirdfyStore
 
+MEDIA_EXPIRE_GRACE_MS = 24 * 60 * 60 * 1000
 
-def _download_atomic(url: str, dest: Path) -> bool:
+
+def _download_atomic(url: str, dest: Path, http_pool: HTTPPool | None = None) -> tuple[bool, bool]:
+    """Download URL atomically. Returns (ok, permanently_missing)."""
     dest.parent.mkdir(parents=True, exist_ok=True)
     tmp = dest.with_suffix(dest.suffix + ".part")
+    owns_pool = http_pool is None
+    pool = HTTPPool() if owns_pool else http_pool
     try:
-        req = urllib.request.Request(url, headers={"user-agent": "Mozilla/5.0"})
-        with urllib.request.urlopen(req, timeout=45) as resp, tmp.open("wb") as out:
-            shutil.copyfileobj(resp, out)
+        with tmp.open("wb") as out:
+            pool.download_to_file(
+                url,
+                out,
+                headers={"user-agent": "Mozilla/5.0"},
+                timeout=45,
+            )
         if tmp.stat().st_size == 0:
             tmp.unlink(missing_ok=True)
-            return False
+            return False, False
         tmp.replace(dest)
-        return True
+        return True, False
+    except urllib.error.HTTPError as exc:
+        tmp.unlink(missing_ok=True)
+        return False, exc.code in (404, 410)
     except Exception:
         tmp.unlink(missing_ok=True)
-        return False
+        return False, False
+    finally:
+        if owns_pool:
+            pool.close()
 
 
 def _make_thumbnail(src_pic: Path, thumb_dest: Path, max_dim: int = 420) -> Path | None:
@@ -54,6 +71,22 @@ def _make_thumbnail(src_pic: Path, thumb_dest: Path, max_dim: int = 420) -> Path
     return thumb_dest
 
 
+def _existing_path(recorded: str | None, fallback: Path) -> Path | None:
+    if recorded:
+        candidate = Path(recorded)
+        if candidate.exists():
+            return candidate
+    if fallback.exists():
+        return fallback
+    return None
+
+
+def _parse_unavailable(raw: str | None) -> set[str]:
+    if not raw:
+        return set()
+    return {g.strip() for g in raw.split(",") if g.strip()}
+
+
 def sync_media(
     client: BirdfyClient,
     store: BirdfyStore,
@@ -62,6 +95,8 @@ def sync_media(
     birds_only: bool = True,
     limit: int | None = None,
     max_workers: int = 6,
+    retry_unavailable: bool = False,
+    now_ms: int | None = None,
 ) -> dict[str, int]:
     """Incrementally download missing photos/videos and generate thumbnails."""
     out = Path(out_dir).resolve()
@@ -79,9 +114,9 @@ def sync_media(
     limit_sql = f"LIMIT {int(limit)}" if limit else ""
     rows = store.conn.execute(
         f"""
-        SELECT serial_number, alarm_id, local_date, primary_species_en,
+        SELECT serial_number, alarm_id, alert_time_ms, local_date, primary_species_en,
                pic_key, record_dir, record_url, ai_record_dir,
-               local_pic_path, local_thumb_path, local_video_path
+               local_pic_path, local_thumb_path, local_video_path, media_unavailable
         FROM events
         {where}
         ORDER BY alert_time_ms DESC
@@ -89,9 +124,12 @@ def sync_media(
         """
     ).fetchall()
 
+    current_ms = int(time.time() * 1000) if now_ms is None else now_ms
     need_fetch: list[dict[str, Any]] = []
+    need_thumbs: list[tuple[str, str, Path, Path]] = []
     thumbs_generated = 0
     skipped = 0
+    db_dirty = False
 
     for r in rows:
         alarm_id = r["alarm_id"]
@@ -101,21 +139,13 @@ def sync_media(
         expected_vid = day_dir / f"{alarm_id}_{slug}.mp4"
         expected_thumb = thumbs_dir / f"{alarm_id}.jpg"
 
-        has_pic = bool(r["local_pic_path"] and Path(r["local_pic_path"]).exists()) or expected_pic.exists()
-        has_vid = bool(r["local_video_path"] and Path(r["local_video_path"]).exists()) or expected_vid.exists()
-
-        pic_path = Path(r["local_pic_path"]) if (r["local_pic_path"] and Path(r["local_pic_path"]).exists()) else (expected_pic if expected_pic.exists() else None)
-        vid_path = Path(r["local_video_path"]) if (r["local_video_path"] and Path(r["local_video_path"]).exists()) else (expected_vid if expected_vid.exists() else None)
+        pic_path = _existing_path(r["local_pic_path"], expected_pic)
+        vid_path = _existing_path(r["local_video_path"], expected_vid)
         thumb_path = Path(r["local_thumb_path"]) if (r["local_thumb_path"] and Path(r["local_thumb_path"]).exists()) else None
 
-        # Backfill thumbnail if photo already exists locally
         if pic_path and not thumb_path:
-            made = _make_thumbnail(pic_path, expected_thumb)
-            if made:
-                thumb_path = made
-                thumbs_generated += 1
+            need_thumbs.append((r["serial_number"], alarm_id, pic_path, expected_thumb))
 
-        # Update DB if existing files weren't recorded yet
         if (pic_path and str(pic_path) != r["local_pic_path"]) or (thumb_path and str(thumb_path) != r["local_thumb_path"]) or (vid_path and str(vid_path) != r["local_video_path"]):
             store.update_event_media(
                 r["serial_number"],
@@ -123,12 +153,15 @@ def sync_media(
                 pic_path=str(pic_path) if pic_path else None,
                 thumb_path=str(thumb_path) if thumb_path else None,
                 video_path=str(vid_path) if vid_path else None,
+                commit=False,
             )
+            db_dirty = True
 
+        unavailable = set() if retry_unavailable else _parse_unavailable(r["media_unavailable"])
         missing_groups: list[str] = []
-        if want_pic and not has_pic and r["pic_key"]:
+        if want_pic and not pic_path and r["pic_key"] and "pic" not in unavailable:
             missing_groups.append("pic")
-        if want_vid and not has_vid and (r["record_dir"] or r["record_url"]):
+        if want_vid and not vid_path and (r["record_dir"] or r["record_url"]) and "video" not in unavailable:
             missing_groups.append("video")
 
         if missing_groups:
@@ -136,6 +169,7 @@ def sync_media(
                 {
                     "row": r,
                     "groups": missing_groups,
+                    "unavailable": _parse_unavailable(r["media_unavailable"]),
                     "pic_dest": expected_pic,
                     "vid_dest": expected_vid,
                     "thumb_dest": expected_thumb,
@@ -143,6 +177,27 @@ def sync_media(
             )
         else:
             skipped += 1
+
+    if need_thumbs:
+        thumb_updates: list[tuple[str, str, str]] = []
+        with ThreadPoolExecutor(max_workers=max_workers) as pool:
+            thumb_futs = {
+                pool.submit(_make_thumbnail, src_pic, dst_thumb): (sn, aid)
+                for sn, aid, src_pic, dst_thumb in need_thumbs
+            }
+            for fut in as_completed(thumb_futs):
+                sn, aid = thumb_futs[fut]
+                made = fut.result()
+                if made:
+                    thumbs_generated += 1
+                    thumb_updates.append((sn, aid, str(made)))
+        for sn, aid, made_str in thumb_updates:
+            store.update_event_media(sn, aid, thumb_path=made_str, commit=False)
+            db_dirty = True
+
+    if db_dirty:
+        store.conn.commit()
+        db_dirty = False
 
     if not need_fetch:
         return {
@@ -171,50 +226,85 @@ def sync_media(
         for res in client.get_download_links(req_items):
             links_by_id[str(res.get("alarmId"))] = res
 
-    def _worker(item: dict[str, Any]) -> tuple[str, str, str | None, str | None, str | None, int, int, int]:
+    media_pool = HTTPPool()
+
+    def _worker(item: dict[str, Any]) -> tuple[str, str, str | None, str | None, str | None, set[str], set[str], int, int, int]:
         r = item["row"]
         alarm_id = r["alarm_id"]
+        has_response = alarm_id in links_by_id
         link_info = links_by_id.get(alarm_id, {})
+        is_past_grace = (current_ms - int(r["alert_time_ms"])) >= MEDIA_EXPIRE_GRACE_MS
         pic_out: str | None = None
         thumb_out: str | None = None
         vid_out: str | None = None
+        newly_unavailable: set[str] = set()
+        resolved_groups: set[str] = set()
         p_cnt = v_cnt = t_cnt = 0
 
         if "pic" in item["groups"]:
             pics = link_info.get("picList") or []
-            if pics and _download_atomic(pics[0], item["pic_dest"]):
-                pic_out = str(item["pic_dest"])
-                p_cnt = 1
-                made = _make_thumbnail(item["pic_dest"], item["thumb_dest"])
-                if made:
-                    thumb_out = str(made)
-                    t_cnt = 1
+            if pics:
+                ok, gone = _download_atomic(pics[0], item["pic_dest"], http_pool=media_pool)
+                if ok:
+                    pic_out = str(item["pic_dest"])
+                    resolved_groups.add("pic")
+                    p_cnt = 1
+                    made = _make_thumbnail(item["pic_dest"], item["thumb_dest"])
+                    if made:
+                        thumb_out = str(made)
+                        t_cnt = 1
+                elif gone and is_past_grace:
+                    newly_unavailable.add("pic")
+            elif has_response and "picList" in link_info and is_past_grace:
+                newly_unavailable.add("pic")
 
         if "video" in item["groups"]:
             vids = link_info.get("videoFileList") or []
-            if vids and _download_atomic(vids[0], item["vid_dest"]):
-                vid_out = str(item["vid_dest"])
-                v_cnt = 1
+            if vids:
+                ok, gone = _download_atomic(vids[0], item["vid_dest"], http_pool=media_pool)
+                if ok:
+                    vid_out = str(item["vid_dest"])
+                    resolved_groups.add("video")
+                    v_cnt = 1
+                elif gone and is_past_grace:
+                    newly_unavailable.add("video")
+            elif has_response and "videoFileList" in link_info and is_past_grace:
+                newly_unavailable.add("video")
 
-        return r["serial_number"], alarm_id, pic_out, thumb_out, vid_out, p_cnt, v_cnt, t_cnt
+        return r["serial_number"], alarm_id, pic_out, thumb_out, vid_out, newly_unavailable, resolved_groups, p_cnt, v_cnt, t_cnt
 
     photos_downloaded = 0
     videos_downloaded = 0
-    with ThreadPoolExecutor(max_workers=max_workers) as pool:
-        futures = [pool.submit(_worker, item) for item in need_fetch]
-        for fut in as_completed(futures):
-            sn, alarm_id, pic_out, thumb_out, vid_out, p_cnt, v_cnt, t_cnt = fut.result()
-            photos_downloaded += p_cnt
-            videos_downloaded += v_cnt
-            thumbs_generated += t_cnt
-            if pic_out or thumb_out or vid_out:
-                store.update_event_media(
-                    sn,
-                    alarm_id,
-                    pic_path=pic_out,
-                    thumb_path=thumb_out,
-                    video_path=vid_out,
-                )
+    worker_results: list[tuple[dict[str, Any], tuple[str, str, str | None, str | None, str | None, set[str], set[str], int, int, int]]] = []
+    try:
+        with ThreadPoolExecutor(max_workers=max_workers) as pool:
+            futures = {pool.submit(_worker, item): item for item in need_fetch}
+            for fut in as_completed(futures):
+                worker_results.append((futures[fut], fut.result()))
+    finally:
+        media_pool.close()
+
+    for item, (sn, alarm_id, pic_out, thumb_out, vid_out, newly_unavail, resolved, p_cnt, v_cnt, t_cnt) in worker_results:
+        photos_downloaded += p_cnt
+        videos_downloaded += v_cnt
+        thumbs_generated += t_cnt
+        updated_unavail = (item["unavailable"] | newly_unavail) - resolved
+        unavail_changed = updated_unavail != item["unavailable"]
+        if pic_out or thumb_out or vid_out or unavail_changed:
+            store.update_event_media(
+                sn,
+                alarm_id,
+                pic_path=pic_out,
+                thumb_path=thumb_out,
+                video_path=vid_out,
+                media_unavailable=",".join(sorted(updated_unavail)) or None,
+                update_unavailable=unavail_changed,
+                commit=False,
+            )
+            db_dirty = True
+
+    if db_dirty:
+        store.conn.commit()
 
     return {
         "photos_downloaded": photos_downloaded,

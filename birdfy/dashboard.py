@@ -71,10 +71,15 @@ UI_STRINGS: dict[str, dict[str, str]] = {
 }
 
 
-def _media_url(path: str | None, page_dir: Path) -> str | None:
-    if not path or not Path(path).is_file():
+def _media_url(path: str | None, page_dir: Path, cache: dict[str, str | None] | None = None) -> str | None:
+    if not path:
         return None
-    return quote(Path(os.path.relpath(path, page_dir)).as_posix())
+    if cache is not None and path in cache:
+        return cache[path]
+    result = quote(Path(os.path.relpath(path, page_dir)).as_posix()) if Path(path).is_file() else None
+    if cache is not None:
+        cache[path] = result
+    return result
 
 
 def _script_json(value: Any) -> str:
@@ -87,17 +92,18 @@ def _script_json(value: Any) -> str:
     )
 
 
-def build_dashboard_html(
+def render_dashboard_html(
     stats: dict[str, Any],
-    out_path: str | Path = "data/dashboard.html",
+    page_dir: str | Path,
     lang: str = "en",
     gallery_limit: int = 24,
     initial_visible: int = 9,
     visits: list[dict[str, Any]] | None = None,
-) -> Path:
-    """Generate a self-contained HTML dashboard: the day view of `visits`, then charts and the photo/video gallery."""
-    out = Path(out_path)
-    out.parent.mkdir(parents=True, exist_ok=True)
+    media_url_cache: dict[str, str | None] | None = None,
+) -> str:
+    """Render a self-contained HTML dashboard string."""
+    base_dir = Path(page_dir)
+    url_cache = media_url_cache if media_url_cache is not None else {}
     ui = UI_STRINGS.get(lang, UI_STRINGS["en"])
     html_lang = lang if lang in UI_STRINGS else "en"
 
@@ -144,14 +150,14 @@ def build_dashboard_html(
 
     gallery_items = []
     for item in (stats.get("gallery") or [])[:gallery_limit]:
-        thumb_url = _media_url(item["thumb_path"], out.parent)
+        thumb_url = _media_url(item["thumb_path"], base_dir, url_cache)
         if thumb_url:
             gallery_items.append(
                 {
                     **item,
                     "thumb_url": thumb_url,
-                    "pic_url": _media_url(item.get("local_pic_path"), out.parent) or thumb_url,
-                    "video_url": _media_url(item.get("local_video_path"), out.parent),
+                    "pic_url": _media_url(item.get("local_pic_path"), base_dir, url_cache) or thumb_url,
+                    "video_url": _media_url(item.get("local_video_path"), base_dir, url_cache),
                 }
             )
     gallery_species_present: list[str] = []
@@ -244,9 +250,9 @@ def build_dashboard_html(
                 "species": v["species"],
                 "speciesId": v["species_id"],
                 "box": v["box"],
-                "thumb": _media_url(v["thumb_path"], out.parent),
-                "pic": _media_url(v["pic_path"], out.parent),
-                "video": _media_url(v["video_path"], out.parent),
+                "thumb": _media_url(v["thumb_path"], base_dir, url_cache),
+                "pic": _media_url(v["pic_path"], base_dir, url_cache),
+                "video": _media_url(v["video_path"], base_dir, url_cache),
             }
             for v in visits or []
         ],
@@ -934,5 +940,27 @@ lb.addEventListener('click', e => {{ if (e.target === lb) closeLightbox(); }});
 </body>
 </html>
 """
+    return html
+
+
+def build_dashboard_html(
+    stats: dict[str, Any],
+    out_path: str | Path = "data/dashboard.html",
+    lang: str = "en",
+    gallery_limit: int = 24,
+    initial_visible: int = 9,
+    visits: list[dict[str, Any]] | None = None,
+) -> Path:
+    """Generate a self-contained HTML dashboard: the day view of `visits`, then charts and the photo/video gallery."""
+    out = Path(out_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    html = render_dashboard_html(
+        stats,
+        out.parent,
+        lang=lang,
+        gallery_limit=gallery_limit,
+        initial_visible=initial_visible,
+        visits=visits,
+    )
     out.write_text(html, encoding="utf-8")
     return out
