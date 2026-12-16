@@ -10,10 +10,11 @@ import struct
 import time
 import urllib.error
 import urllib.parse
-import urllib.request
 import uuid
 from pathlib import Path
 from typing import Any, Iterator
+
+from birdfy.http_pool import HTTPPool
 
 DEFAULT_UCID = "513774810c"
 LOCALWEB_BASE = "https://localweb.netvue.co/v1/"
@@ -128,7 +129,12 @@ class BirdfyClient:
         self.session_path = Path(session_path)
         self.lang = lang if lang in SUPPORTED_SPECIES_LANGS else "en"
         self.clock_skew_ms = 0
+        self.last_iter_truncated = False
+        self._http = HTTPPool()
         self._load_session()
+
+    def close(self) -> None:
+        self._http.close()
 
     def _load_session(self) -> None:
         if not self.session_path.exists():
@@ -154,11 +160,16 @@ class BirdfyClient:
             "content-type": "application/json",
             "user-agent": "Mozilla/5.0",
         }
-        req = urllib.request.Request(url, data=json.dumps(body).encode("utf-8"), headers=headers, method="POST")
+        pool = HTTPPool()
         try:
-            with urllib.request.urlopen(req, timeout=30) as resp:
-                raw = resp.read().decode("utf-8")
-                return json.loads(raw) if raw else {}
+            raw = pool.request(
+                "POST",
+                url,
+                headers=headers,
+                body=json.dumps(body).encode("utf-8"),
+                timeout=30,
+            ).decode("utf-8")
+            return json.loads(raw) if raw else {}
         except urllib.error.HTTPError as exc:
             err_body = exc.read().decode("utf-8", "ignore")
             ret = None
@@ -170,6 +181,8 @@ class BirdfyClient:
             except Exception:
                 pass
             raise BirdfyAPIError(exc.code, ret, str(msg), err_body) from exc
+        finally:
+            pool.close()
 
     @classmethod
     def login_with_password(
@@ -318,11 +331,15 @@ class BirdfyClient:
             data = json.dumps(body).encode("utf-8")
             headers["content-type"] = "application/json"
 
-        req = urllib.request.Request(url, data=data, headers=headers, method=method)
         try:
-            with urllib.request.urlopen(req, timeout=30) as resp:
-                raw = resp.read().decode("utf-8")
-                return json.loads(raw) if raw else {}
+            raw = self._http.request(
+                method,
+                url,
+                headers=headers,
+                body=data,
+                timeout=30,
+            ).decode("utf-8")
+            return json.loads(raw) if raw else {}
         except urllib.error.HTTPError as exc:
             err_body = exc.read().decode("utf-8", "ignore")
             ret = None
@@ -379,6 +396,7 @@ class BirdfyClient:
     ) -> Iterator[dict[str, Any]]:
         base = self.regional_api2_url(region or self.default_region)
         start_key: str | None = None
+        self.last_iter_truncated = False
         for _ in range(max_pages):
             params: dict[str, Any] = {
                 "limit": limit,
@@ -393,11 +411,17 @@ class BirdfyClient:
                 params["endTime"] = end_time_ms
             res = self._raw_request("GET", base, f"devices/{serial_number}/events", params=params)
             events = res.get("events", []) if isinstance(res, dict) else []
+            reached_cutoff = False
             for ev in events:
+                ev_time = int(ev.get("alertTime") or 0)
+                if start_time_ms is not None and ev_time and ev_time < start_time_ms:
+                    reached_cutoff = True
+                    continue
                 yield ev
             start_key = res.get("startKey") if isinstance(res, dict) else None
-            if not start_key or not events:
-                break
+            if reached_cutoff or not start_key or not events:
+                return
+        self.last_iter_truncated = True
 
     def get_bird_event_counts(
         self, serial_number: str, start_time_ms: int, end_time_ms: int, region: str | None = None
@@ -438,16 +462,20 @@ class BirdfyClient:
     def fetch_species_translations(lang: str = "en") -> dict[str, str]:
         """Fetch official localized species names from my.birdfy.com's public bundle."""
         code = lang if lang in SUPPORTED_SPECIES_LANGS else "en"
-        html = urllib.request.urlopen(WEB_ORIGIN + "/", timeout=20).read().decode("utf-8", "ignore")
-        idx_match = re.search(r"src=(/js/index\.[0-9a-f]+\.js)", html)
-        if not idx_match:
-            return {}
-        idx_js = urllib.request.urlopen(WEB_ORIGIN + idx_match.group(1), timeout=20).read().decode("utf-8", "ignore")
-        lang_match = re.search(rf'"moment-species-{re.escape(code)}":"([0-9a-f]{{8}})"', idx_js)
-        if not lang_match:
-            return {}
-        bundle_url = f"{WEB_ORIGIN}/js/moment-species-{code}.{lang_match.group(1)}.js"
-        bundle_js = urllib.request.urlopen(bundle_url, timeout=20).read().decode("utf-8", "ignore")
+        pool = HTTPPool()
+        try:
+            html = pool.request("GET", WEB_ORIGIN + "/", timeout=20).decode("utf-8", "ignore")
+            idx_match = re.search(r"src=(/js/index\.[0-9a-f]+\.js)", html)
+            if not idx_match:
+                return {}
+            idx_js = pool.request("GET", WEB_ORIGIN + idx_match.group(1), timeout=20).decode("utf-8", "ignore")
+            lang_match = re.search(rf'"moment-species-{re.escape(code)}":"([0-9a-f]{{8}})"', idx_js)
+            if not lang_match:
+                return {}
+            bundle_url = f"{WEB_ORIGIN}/js/moment-species-{code}.{lang_match.group(1)}.js"
+            bundle_js = pool.request("GET", bundle_url, timeout=20).decode("utf-8", "ignore")
+        finally:
+            pool.close()
         json_match = re.search(r"JSON\.parse\('((?:\\.|[^'])*)'\)", bundle_js)
         if not json_match:
             return {}

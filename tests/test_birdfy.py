@@ -425,7 +425,7 @@ class TestR2Publish(unittest.TestCase):
         }
         fake_r2.put_file.side_effect = lambda key, path, cache_control=None: calls.append(("put_file", key))
         fake_r2.put_bytes.side_effect = lambda key, data, content_type=None, cache_control=None: calls.append(("put_bytes", key))
-        fake_r2.delete_object.side_effect = lambda key: calls.append(("delete", key))
+        fake_r2.delete_objects.side_effect = lambda keys: calls.extend(("delete", key) for key in keys)
 
         res = publish_to_r2(
             self.store,
@@ -513,8 +513,410 @@ class TestR2Publish(unittest.TestCase):
         fake_r2.list_objects.return_value = {"index.html": {"size": 10, "etag": "a"}, "thumbs/x.jpg": {"size": 5, "etag": "b"}}
         with self.assertRaises(RuntimeError):
             publish_to_r2(self.store, out_dir=self.root, r2_client=fake_r2, lang="fr")
+        fake_r2.delete_objects.assert_not_called()
         fake_r2.delete_object.assert_not_called()
         fake_r2.put_bytes.assert_not_called()
+
+
+class TestPerformanceOptimizations(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        self.store = BirdfyStore(self.root / "birdfy.db")
+        self.addCleanup(self._tmp.cleanup)
+        self.addCleanup(self.store.close)
+
+    def test_sync_uses_incremental_watermark_caches_taxonomy_and_supports_full_flag(self) -> None:
+        old_ev = _bird_event("e1", BASE_ALERT_MS, "Great Tit")
+        new_ev = _bird_event("e2", BASE_ALERT_MS + 60_000, "Great Tit")
+        client = mock.MagicMock(default_region="eu")
+        client.list_devices.return_value = [{"serialNumber": "SN1", "timezone": "UTC"}]
+        client.fetch_species_translations.return_value = {"sp_gt": "Mésange charbonnière"}
+        client.get_tag_list.return_value = [{"id": 10, "name": "Great Tit", "localizedKey": "sp_gt"}]
+
+        iter_calls: list[int | None] = []
+        def fake_iter(sn, region=None, start_time_ms=None, max_pages=200):
+            iter_calls.append(start_time_ms)
+            return iter([old_ev] if len(iter_calls) == 1 else [new_ev])
+        client.iter_events.side_effect = fake_iter
+
+        base_args = {
+            "session": "unused",
+            "db": str(self.root / "birdfy.db"),
+            "out_dir": str(self.root),
+            "lang": "fr",
+            "lang_explicit": "fr",
+            "max_pages": 50,
+            "media": "none",
+            "media_limit": None,
+            "include_non_birds": False,
+            "publish": False,
+            "full": False,
+        }
+
+        with mock.patch.object(birdfy_cli, "BirdfyClient", return_value=client), contextlib.redirect_stdout(io.StringIO()):
+            birdfy_cli.cmd_sync(Namespace(**base_args))
+            birdfy_cli.cmd_sync(Namespace(**base_args))
+            birdfy_cli.cmd_sync(Namespace(**{**base_args, "full": True}))
+
+        self.assertEqual(
+            iter_calls,
+            [None, BASE_ALERT_MS - birdfy_cli.INCREMENTAL_SYNC_OVERLAP_MS, None],
+        )
+        self.assertEqual(client.fetch_species_translations.call_count, 2)
+        self.assertEqual(client.get_tag_list.call_count, 2)
+
+    def test_iter_events_stops_when_page_passes_start_time_cutoff(self) -> None:
+        from birdfy.client import BirdfyClient, save_session_file
+
+        session_path = self.root / "session.json"
+        save_session_file(session_path, {"userID": 1, "token": "t", "region": "eu"}, "udid-1")
+        client = BirdfyClient(session_path)
+        self.addCleanup(client.close)
+
+        pages = [
+            {
+                "events": [
+                    {"alarmId": "a3", "alertTime": BASE_ALERT_MS + 2000},
+                    {"alarmId": "a2", "alertTime": BASE_ALERT_MS + 1000},
+                    {"alarmId": "a1", "alertTime": BASE_ALERT_MS - 1000},
+                ],
+                "startKey": "page2",
+            },
+            {
+                "events": [{"alarmId": "a0", "alertTime": BASE_ALERT_MS - 2000}],
+                "startKey": None,
+            },
+        ]
+        with mock.patch.object(client, "_raw_request", side_effect=pages) as raw_req:
+            got = list(client.iter_events("SN1", start_time_ms=BASE_ALERT_MS))
+
+        self.assertEqual([e["alarmId"] for e in got], ["a3", "a2"])
+        self.assertEqual(raw_req.call_count, 1)
+
+    def test_sync_media_skips_expired_unavailable_media_on_repeat_runs_but_retries_fresh(self) -> None:
+        from birdfy.media import MEDIA_EXPIRE_GRACE_MS, sync_media
+
+        now_ms = BASE_ALERT_MS + 40 * 86400 * 1000
+        old_ev = _bird_event("old1", BASE_ALERT_MS, "Great Tit")
+        old_ev["pic"] = "bucket/old.jpg"
+        fresh_ev = _bird_event("fresh1", now_ms - 60_000, "Great Tit")
+        fresh_ev["pic"] = "bucket/fresh.jpg"
+        self.store.upsert_events("SN1", [old_ev, fresh_ev], tz_name="UTC")
+
+        client = mock.MagicMock()
+        client.get_download_links.side_effect = lambda items: [
+            {"alarmId": it["alarmId"], "picList": [], "videoFileList": []} for it in items
+        ]
+
+        sync_media(client, self.store, out_dir=self.root, media_types=("pic",), now_ms=now_ms)
+        first_requested = [it["alarmId"] for it in client.get_download_links.call_args.args[0]]
+        self.assertEqual(set(first_requested), {"old1", "fresh1"})
+
+        client.get_download_links.reset_mock()
+        sync_media(client, self.store, out_dir=self.root, media_types=("pic",), now_ms=now_ms + 60_000)
+        second_requested = [it["alarmId"] for it in client.get_download_links.call_args.args[0]]
+        self.assertEqual(second_requested, ["fresh1"])
+
+        client.get_download_links.reset_mock()
+        sync_media(
+            client,
+            self.store,
+            out_dir=self.root,
+            media_types=("pic",),
+            retry_unavailable=True,
+            now_ms=now_ms + MEDIA_EXPIRE_GRACE_MS,
+        )
+        retried = [it["alarmId"] for it in client.get_download_links.call_args.args[0]]
+        self.assertEqual(set(retried), {"old1", "fresh1"})
+
+    def test_dashboard_visits_backfills_and_reuses_precomputed_bird_box_and_filters_by_date(self) -> None:
+        recent_ms = BASE_ALERT_MS
+        old_ms = int(datetime(2026, 8, 1, 10, tzinfo=timezone.utc).timestamp() * 1000)
+        self.store.upsert_events(
+            "SN1",
+            [_bird_event("recent", recent_ms, "Great Tit"), _bird_event("old", old_ms, "Great Tit")],
+            tz_name="UTC",
+        )
+        self.store.conn.execute("UPDATE events SET bird_box_json = NULL")
+        self.store.conn.commit()
+
+        visits_first = self.store.dashboard_visits(lang="en")
+        self.assertEqual(len(visits_first), 2)
+        self.assertEqual(visits_first[0]["box"], {"x": 0.2, "y": 0.3, "w": 0.3, "h": 0.4, "steady": False})
+
+        with mock.patch("birdfy.store.first_frame_bird_box") as parse_box:
+            visits_recent = self.store.dashboard_visits(lang="en", since_date="2026-12-01")
+        parse_box.assert_not_called()
+        self.assertEqual(len(visits_recent), 1)
+        self.assertEqual(visits_recent[0]["box"], visits_first[0]["box"])
+
+    def test_http_pool_reuses_keepalive_connections_and_r2_batch_deletes_xml_with_md5(self) -> None:
+        import http.server
+        import socketserver
+        import threading
+        import xml.etree.ElementTree as ET
+        from birdfy.http_pool import HTTPPool
+        from birdfy.publish import R2Client
+
+        state = {"conns": 0, "requests": 0, "deleted": [], "md5_ok": False, "fail_next_delete": False}
+
+        class KeepAliveServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
+            daemon_threads = True
+            allow_reuse_address = True
+
+            def process_request_thread(self, request, client_address):
+                state["conns"] += 1
+                super().process_request_thread(request, client_address)
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, fmt, *args):
+                pass
+
+            def do_GET(self):
+                state["requests"] += 1
+                body = b"ok"
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Connection", "keep-alive")
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_POST(self):
+                import hashlib
+
+                state["requests"] += 1
+                length = int(self.headers.get("Content-Length", "0"))
+                body = self.rfile.read(length)
+                expected_md5 = base64.b64encode(hashlib.md5(body).digest()).decode("ascii")
+                state["md5_ok"] = self.headers.get("Content-MD5") == expected_md5
+                root = ET.fromstring(body)
+                for key_el in root.findall(".//Key"):
+                    if key_el.text:
+                        state["deleted"].append(key_el.text)
+                if state["fail_next_delete"]:
+                    resp = (
+                        b'<?xml version="1.0" encoding="UTF-8"?>'
+                        b'<DeleteResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">'
+                        b"<Error><Key>bad</Key><Code>AccessDenied</Code><Message>denied</Message></Error>"
+                        b"</DeleteResult>"
+                    )
+                else:
+                    resp = b'<?xml version="1.0" encoding="UTF-8"?><DeleteResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"/>'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/xml")
+                self.send_header("Content-Length", str(len(resp)))
+                self.send_header("Connection", "keep-alive")
+                self.end_headers()
+                self.wfile.write(resp)
+
+        srv = KeepAliveServer(("127.0.0.1", 0), Handler)
+        t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+        t.start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        base = f"http://127.0.0.1:{srv.server_address[1]}"
+
+        pool = HTTPPool()
+        self.addCleanup(pool.close)
+        for _ in range(5):
+            self.assertEqual(pool.request("GET", f"{base}/ping"), b"ok")
+        self.assertEqual(state["requests"], 5)
+        self.assertEqual(state["conns"], 1)
+
+        r2 = R2Client(endpoint=base, bucket="b", access_key_id="AKIA", secret_access_key="SECRET")
+        self.addCleanup(r2.close)
+        r2.delete_objects(["thumbs/a.jpg", "media/2026-12-16/steller's_jay.mp4"])
+        self.assertTrue(state["md5_ok"])
+        self.assertEqual(state["deleted"], ["thumbs/a.jpg", "media/2026-12-16/steller's_jay.mp4"])
+        self.assertEqual(state["requests"], 6)
+
+        state["fail_next_delete"] = True
+        with self.assertRaises(RuntimeError):
+            r2.delete_objects(["bad"])
+
+    def test_http_pool_rejects_unhandled_3xx_cross_origin_307_and_post_replay(self) -> None:
+        import http.server
+        import socketserver
+        import threading
+        import urllib.error
+        from birdfy.http_pool import HTTPPool
+
+        hits: list[tuple[str, str]] = []
+        second_origin_hits: list[bytes] = []
+
+        class TargetHandler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+            def log_message(self, fmt, *args): pass
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                second_origin_hits.append(self.rfile.read(length))
+                self.send_response(200)
+                self.send_header("Content-Length", "2")
+                self.end_headers()
+                self.wfile.write(b"ok")
+
+        target_srv = http.server.HTTPServer(("127.0.0.1", 0), TargetHandler)
+        t_target = threading.Thread(target=target_srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+        t_target.start()
+        self.addCleanup(target_srv.server_close)
+        self.addCleanup(target_srv.shutdown)
+        target_url = f"http://127.0.0.1:{target_srv.server_address[1]}/steal"
+
+        class PrimaryHandler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+            def log_message(self, fmt, *args): pass
+            def do_GET(self):
+                hits.append(("GET", self.path))
+                if self.path == "/noloc":
+                    self.send_response(302)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                else:
+                    self.send_response(200)
+                    self.send_header("Content-Length", "2")
+                    self.send_header("Connection", "keep-alive")
+                    self.end_headers()
+                    self.wfile.write(b"ok")
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                if length:
+                    self.rfile.read(length)
+                hits.append(("POST", self.path))
+                if self.path == "/redir307":
+                    self.send_response(307)
+                    self.send_header("Location", target_url)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                elif self.path == "/drop":
+                    self.close_connection = True
+
+        srv = socketserver.ThreadingMixIn
+        class PrimaryServer(srv, http.server.HTTPServer):
+            daemon_threads = True
+            allow_reuse_address = True
+
+        primary = PrimaryServer(("127.0.0.1", 0), PrimaryHandler)
+        t_primary = threading.Thread(target=primary.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+        t_primary.start()
+        self.addCleanup(primary.server_close)
+        self.addCleanup(primary.shutdown)
+        base = f"http://127.0.0.1:{primary.server_address[1]}"
+
+        pool = HTTPPool()
+        self.addCleanup(pool.close)
+
+        with self.assertRaises(urllib.error.HTTPError) as ctx:
+            pool.request("GET", f"{base}/noloc")
+        self.assertEqual(ctx.exception.code, 302)
+        ctx.exception.close()
+
+        with self.assertRaises(urllib.error.HTTPError) as ctx307:
+            pool.request("POST", f"{base}/redir307", body=b"secret")
+        self.assertEqual(ctx307.exception.code, 307)
+        ctx307.exception.close()
+        self.assertEqual(second_origin_hits, [])
+
+        self.assertEqual(pool.request("GET", f"{base}/warm"), b"ok")
+        with self.assertRaises(urllib.error.URLError):
+            pool.request("POST", f"{base}/drop", body=b"once")
+        self.assertEqual(hits.count(("POST", "/drop")), 1)
+
+    def test_capped_sync_does_not_skip_older_pages_and_media_replacement_clears_exclusion(self) -> None:
+        from birdfy.media import sync_media
+
+        client = mock.MagicMock(default_region="eu")
+        client.list_devices.return_value = [{"serialNumber": "SN1", "timezone": "UTC"}]
+        client.fetch_species_translations.return_value = {"sp_gt": "Mésange"}
+        client.get_tag_list.return_value = [{"id": 10, "name": "Great Tit", "localizedKey": "sp_gt"}]
+
+        iter_starts: list[int | None] = []
+        def fake_iter(sn, region=None, start_time_ms=None, max_pages=200):
+            iter_starts.append(start_time_ms)
+            client.last_iter_truncated = max_pages == 1
+            return iter([_bird_event("e1", BASE_ALERT_MS, "Great Tit")])
+        client.iter_events.side_effect = fake_iter
+
+        base_args = {
+            "session": "unused",
+            "db": str(self.root / "birdfy.db"),
+            "out_dir": str(self.root),
+            "lang": "fr",
+            "lang_explicit": "fr",
+            "media": "none",
+            "media_limit": None,
+            "include_non_birds": False,
+            "publish": False,
+            "full": False,
+        }
+        with mock.patch.object(birdfy_cli, "BirdfyClient", return_value=client), contextlib.redirect_stdout(io.StringIO()):
+            birdfy_cli.cmd_sync(Namespace(**base_args, max_pages=1))
+            birdfy_cli.cmd_sync(Namespace(**base_args, max_pages=200))
+            birdfy_cli.cmd_sync(Namespace(**base_args, max_pages=200))
+
+        self.assertEqual(iter_starts, [None, None, BASE_ALERT_MS - birdfy_cli.INCREMENTAL_SYNC_OVERLAP_MS])
+
+        now_ms = BASE_ALERT_MS + 40 * 86400 * 1000
+        ev = _bird_event("m1", BASE_ALERT_MS, "Great Tit")
+        ev["pic"] = "bucket/gone.jpg"
+        self.store.upsert_events("SN1", [ev], tz_name="UTC")
+
+        mclient = mock.MagicMock()
+        mclient.get_download_links.return_value = [{"alarmId": "m1", "videoFileList": []}]
+        sync_media(mclient, self.store, out_dir=self.root, media_types=("pic",), now_ms=now_ms)
+        mclient.get_download_links.reset_mock()
+        mclient.get_download_links.return_value = [{"alarmId": "m1", "picList": []}]
+        sync_media(mclient, self.store, out_dir=self.root, media_types=("pic",), now_ms=now_ms)
+        self.assertEqual(mclient.get_download_links.call_count, 1)
+
+        ev["pic"] = "bucket/replaced.jpg"
+        self.store.upsert_events("SN1", [ev], tz_name="UTC")
+        mclient.get_download_links.reset_mock()
+        sync_media(mclient, self.store, out_dir=self.root, media_types=("pic",), now_ms=now_ms)
+        self.assertEqual(mclient.get_download_links.call_count, 1)
+
+    def test_capped_incremental_sync_clears_backfill_and_lang_switch_avoids_species_split(self) -> None:
+        client = mock.MagicMock(default_region="eu")
+        client.list_devices.return_value = [{"serialNumber": "SN1", "timezone": "UTC"}]
+        client.get_tag_list.return_value = [{"id": 10, "name": "Great Tit", "localizedKey": "sp_gt"}]
+
+        iter_starts: list[int | None] = []
+        def fake_iter(sn, region=None, start_time_ms=None, max_pages=200):
+            iter_starts.append(start_time_ms)
+            client.last_iter_truncated = max_pages == 1
+            return iter([_bird_event(f"e{len(iter_starts)}", BASE_ALERT_MS + len(iter_starts) * 60_000, "Great Tit")])
+        client.iter_events.side_effect = fake_iter
+        client.fetch_species_translations.side_effect = lambda lang: (
+            {"sp_gt": "Mésange charbonnière"} if lang == "fr" else {"sp_gt": "Great Tit"}
+        )
+
+        base_args = {
+            "session": "unused",
+            "db": str(self.root / "birdfy.db"),
+            "out_dir": str(self.root),
+            "media": "none",
+            "media_limit": None,
+            "include_non_birds": False,
+            "publish": False,
+            "full": False,
+        }
+        with mock.patch.object(birdfy_cli, "BirdfyClient", return_value=client), contextlib.redirect_stdout(io.StringIO()):
+            birdfy_cli.cmd_sync(Namespace(**base_args, lang="en", lang_explicit="en", max_pages=200))
+            birdfy_cli.cmd_sync(Namespace(**base_args, lang="fr", lang_explicit="fr", max_pages=1))
+            birdfy_cli.cmd_sync(Namespace(**base_args, lang="en", lang_explicit="en", max_pages=200))
+
+        self.assertEqual(iter_starts[0], None)
+        self.assertIsNotNone(iter_starts[1])
+        self.assertEqual(iter_starts[2], None)
+
+        check_store = BirdfyStore(self.root / "birdfy.db")
+        self.addCleanup(check_store.close)
+        en_species = [row["species_local"] for row in check_store.summary_stats(lang="en")["by_species"] if row["is_bird"]]
+        fr_species = [row["species_local"] for row in check_store.summary_stats(lang="fr")["by_species"] if row["is_bird"]]
+        self.assertEqual(en_species, ["Great Tit"])
+        self.assertEqual(fr_species, ["Mésange charbonnière"])
 
 
 if __name__ == "__main__":

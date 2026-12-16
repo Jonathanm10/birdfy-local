@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import hashlib
 import hmac
 import json
@@ -9,7 +10,6 @@ import tempfile
 import time
 import urllib.error
 import urllib.parse
-import urllib.request
 import xml.etree.ElementTree as ET
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -17,7 +17,8 @@ from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
-from birdfy.dashboard import build_dashboard_html
+from birdfy.dashboard import render_dashboard_html
+from birdfy.http_pool import HTTPPool
 from birdfy.store import BirdfyStore
 
 DEFAULT_RETENTION_DAYS = 90
@@ -143,6 +144,10 @@ class R2Client:
         self.now_fn = now_fn or (lambda: datetime.now(timezone.utc))
         parsed = urllib.parse.urlparse(self.endpoint)
         self.host = parsed.netloc
+        self._http = HTTPPool()
+
+    def close(self) -> None:
+        self._http.close()
 
     def _signed_headers(
         self,
@@ -233,10 +238,15 @@ class R2Client:
         last_exc: Exception | None = None
         for attempt in range(retries + 1):
             headers = self._signed_headers(method, canonical_uri, params, payload_hash, extra_headers=extra_headers)
-            req = urllib.request.Request(url, data=body if method in ("PUT", "POST") else None, headers=headers, method=method)
             try:
-                with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-                    return resp.read()
+                return self._http.request(
+                    method,
+                    url,
+                    headers=headers,
+                    body=body if method in ("PUT", "POST") else None,
+                    timeout=self.timeout,
+                    max_redirects=0,
+                )
             except urllib.error.HTTPError as exc:
                 err_body = exc.read().decode("utf-8", errors="replace")[:300]
                 if exc.code >= 500 and attempt < retries:
@@ -291,6 +301,42 @@ class R2Client:
     def delete_object(self, key: str) -> None:
         self._request("DELETE", key=key)
 
+    def delete_objects(self, keys: list[str], batch_size: int = 1000) -> None:
+        if not keys:
+            return
+        for i in range(0, len(keys), batch_size):
+            batch = keys[i : i + batch_size]
+            root = ET.Element("Delete")
+            quiet = ET.SubElement(root, "Quiet")
+            quiet.text = "true"
+            for key in batch:
+                obj_el = ET.SubElement(root, "Object")
+                key_el = ET.SubElement(obj_el, "Key")
+                key_el.text = key
+            body = ET.tostring(root, encoding="utf-8", xml_declaration=True).replace(b"\r", b"&#13;")
+            content_md5 = base64.b64encode(hashlib.md5(body).digest()).decode("ascii")
+            raw = self._request(
+                "POST",
+                query_params=[("delete", "")],
+                body=body,
+                extra_headers={
+                    "Content-Type": "application/xml",
+                    "Content-MD5": content_md5,
+                },
+            )
+            if raw:
+                resp_root = ET.fromstring(raw)
+                errors = resp_root.findall("s3:Error", S3_NS) + resp_root.findall("Error")
+                if errors:
+                    first = errors[0]
+                    err_key = first.findtext("s3:Key", default="", namespaces=S3_NS) or first.findtext("Key") or ""
+                    err_msg = (
+                        first.findtext("s3:Message", default="", namespaces=S3_NS)
+                        or first.findtext("Message")
+                        or "unknown error"
+                    )
+                    raise RuntimeError(f"R2 batch delete failed for {len(errors)} key(s) (e.g. {err_key}): {err_msg}")
+
 
 def _safe_relative_media_key(path_str: str | None, out_dir: Path) -> tuple[str, Path] | None:
     if not path_str:
@@ -320,47 +366,57 @@ def build_publish_bundle(
     lang: str = "fr",
     retention_days: int = DEFAULT_RETENTION_DAYS,
     today: date | None = None,
+    stats: dict[str, Any] | None = None,
 ) -> tuple[bytes, dict[str, Path], int]:
     """Build published Carnet HTML bytes and exact allowlisted media map for the retention window."""
     out_path = Path(out_dir)
-    stats = store.summary_stats(lang=lang)
-    visits = store.dashboard_visits(lang=lang)
-
+    cutoff: str | None = None
     if retention_days and retention_days > 0:
         ref_day = today or date.today()
         cutoff = (ref_day - timedelta(days=retention_days)).isoformat()
-        visits = [v for v in visits if (v.get("date") or "") >= cutoff]
+
+    stats = store.summary_stats(lang=lang) if stats is None else stats
+    visits = store.dashboard_visits(lang=lang, since_date=cutoff)
+    if cutoff is not None:
         stats = {
             **stats,
             "gallery": [g for g in stats.get("gallery", []) if (g.get("local_date") or "") >= cutoff],
         }
 
     media_files: dict[str, Path] = {}
+    url_cache: dict[str, str | None] = {}
+    resolved_cache: dict[str, tuple[str, Path] | None] = {}
     referenced_media_count = 0
+
+    def _collect(path_str: str | None) -> None:
+        nonlocal referenced_media_count
+        if not path_str:
+            return
+        referenced_media_count += 1
+        if path_str not in resolved_cache:
+            resolved = _safe_relative_media_key(path_str, out_path)
+            resolved_cache[path_str] = resolved
+            if resolved:
+                url_cache[path_str] = urllib.parse.quote(resolved[0])
+        resolved = resolved_cache[path_str]
+        if resolved:
+            media_files[resolved[0]] = resolved[1]
+
     for visit in visits:
         for field in ("thumb_path", "pic_path", "video_path"):
-            if visit.get(field):
-                referenced_media_count += 1
-            resolved = _safe_relative_media_key(visit.get(field), out_path)
-            if resolved:
-                media_files[resolved[0]] = resolved[1]
+            _collect(visit.get(field))
 
     for item in stats.get("gallery", []):
         for field in ("thumb_path", "local_pic_path", "local_video_path"):
-            if item.get(field):
-                referenced_media_count += 1
-            resolved = _safe_relative_media_key(item.get(field), out_path)
-            if resolved:
-                media_files[resolved[0]] = resolved[1]
+            _collect(item.get(field))
 
-    fd, tmp_name = tempfile.mkstemp(prefix=".dashboard-publish-", suffix=".html", dir=out_path)
-    os.close(fd)
-    tmp_path = Path(tmp_name)
-    try:
-        build_dashboard_html(stats, tmp_path, lang=lang, visits=visits)
-        html_bytes = tmp_path.read_bytes()
-    finally:
-        tmp_path.unlink(missing_ok=True)
+    html_bytes = render_dashboard_html(
+        stats,
+        out_path,
+        lang=lang,
+        visits=visits,
+        media_url_cache=url_cache,
+    ).encode("utf-8")
 
     return html_bytes, media_files, referenced_media_count
 
@@ -374,6 +430,7 @@ def publish_to_r2(
     dry_run: bool = False,
     max_workers: int = 6,
     today: date | None = None,
+    stats: dict[str, Any] | None = None,
 ) -> dict[str, int]:
     """Incrementally sync allowlisted dashboard HTML and media to R2 and prune expired remote files."""
     html_bytes, media_files, referenced_media_count = build_publish_bundle(
@@ -382,6 +439,7 @@ def publish_to_r2(
         lang=lang,
         retention_days=retention_days,
         today=today,
+        stats=stats,
     )
     remote = r2_client.list_objects()
     managed_remote_media = {k for k in remote if k.startswith(("thumbs/", "media/"))}
@@ -447,10 +505,7 @@ def publish_to_r2(
         r2_client.put_bytes("index.html", html_bytes, content_type="text/html; charset=utf-8", cache_control="private, no-cache")
 
     if to_delete:
-        with ThreadPoolExecutor(max_workers=max_workers) as pool:
-            futures = {pool.submit(r2_client.delete_object, key): key for key in to_delete}
-            for fut in as_completed(futures):
-                fut.result()
+        r2_client.delete_objects(to_delete)
 
     if verified != cached:
         _save_verified_media(cache_path, verified)

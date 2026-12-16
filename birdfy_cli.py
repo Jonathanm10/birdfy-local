@@ -28,6 +28,7 @@ from birdfy.store import BirdfyStore
 LAUNCHD_LABEL = "local.birdfy.sync"
 LAUNCHD_PLIST = Path.home() / "Library" / "LaunchAgents" / f"{LAUNCHD_LABEL}.plist"
 PROJECT_DIR = Path(__file__).resolve().parent
+INCREMENTAL_SYNC_OVERLAP_MS = 6 * 60 * 60 * 1000
 
 
 def cmd_login(args: argparse.Namespace) -> None:
@@ -71,9 +72,10 @@ def cmd_import_ls(args: argparse.Namespace) -> None:
     print(f"Imported session for userID={user_info.get('userID')} region={user_info.get('region')} -> {out}")
 
 
-def _write_dashboard(store: BirdfyStore, args: argparse.Namespace) -> Path:
+def _write_dashboard(store: BirdfyStore, args: argparse.Namespace, stats: dict | None = None) -> Path:
+    summary = store.summary_stats(lang=args.lang) if stats is None else stats
     return build_dashboard_html(
-        store.summary_stats(lang=args.lang),
+        summary,
         Path(args.out_dir) / "dashboard.html",
         lang=args.lang,
         visits=store.dashboard_visits(lang=args.lang),
@@ -98,24 +100,44 @@ def cmd_sync(args: argparse.Namespace) -> None:
             print("No Birdfy devices found on account.", file=sys.stderr)
             sys.exit(1)
 
-        translations: dict[str, str] = {}
-        try:
-            translations = client.fetch_species_translations(args.lang)
-        except Exception as exc:
-            print(f"Warning: could not fetch '{args.lang}' translations ({exc}); falling back to EN.", file=sys.stderr)
+        full_sync = bool(getattr(args, "full", False))
+        if full_sync or not store.taxonomy_is_fresh(args.lang):
+            translations: dict[str, str] = {}
+            try:
+                translations = client.fetch_species_translations(args.lang)
+            except Exception as exc:
+                print(f"Warning: could not fetch '{args.lang}' translations ({exc}); falling back to EN.", file=sys.stderr)
 
-        first_region = devices[0].get("region") or client.default_region
-        tags = client.get_tag_list(parent_id=0, region=first_region)
-        tax_count = store.upsert_taxonomy(tags, translations, lang=args.lang)
-        print(f"Taxonomy synced: {tax_count} entries ({len(translations)} '{args.lang}' labels)")
+            first_region = devices[0].get("region") or client.default_region
+            tags = client.get_tag_list(parent_id=0, region=first_region)
+            tax_count = store.upsert_taxonomy(tags, translations, lang=args.lang)
+            print(f"Taxonomy synced: {tax_count} entries ({len(translations)} '{args.lang}' labels)")
+        else:
+            print(f"Taxonomy up-to-date (cached '{args.lang}')")
 
         for dev in devices:
             store.upsert_device(dev)
             sn = dev["serialNumber"]
             region = dev.get("region") or client.default_region
             tz_name = dev.get("timezone")
-            events = list(client.iter_events(sn, region=region, max_pages=args.max_pages))
+            start_time_ms = None
+            if not full_sync and store.device_backfill_complete(sn):
+                latest_ms = store.latest_event_time_ms(sn)
+                if latest_ms is not None:
+                    start_time_ms = max(0, latest_ms - INCREMENTAL_SYNC_OVERLAP_MS)
+            events = list(
+                client.iter_events(
+                    sn,
+                    region=region,
+                    start_time_ms=start_time_ms,
+                    max_pages=args.max_pages,
+                )
+            )
             n_ev, n_birds = store.upsert_events(sn, events, tz_name=tz_name)
+            if getattr(client, "last_iter_truncated", False) is True:
+                store.clear_device_backfill_complete(sn)
+            elif start_time_ms is None:
+                store.mark_device_backfill_complete(sn)
             print(f"Device {dev.get('deviceName') or sn} ({sn}, {region}): {n_ev} events ({n_birds} bird visits)")
 
         if args.media != "none":
@@ -127,6 +149,7 @@ def cmd_sync(args: argparse.Namespace) -> None:
                 media_types=media_types,
                 birds_only=not args.include_non_birds,
                 limit=args.media_limit,
+                retry_unavailable=full_sync,
             )
             print(
                 f"Media synced ({args.media}): "
@@ -135,35 +158,46 @@ def cmd_sync(args: argparse.Namespace) -> None:
             )
 
         csv_path, json_path = store.export_csv_and_json(args.out_dir)
-        dash_path = _write_dashboard(store, args)
+        summary = store.summary_stats(lang=args.lang)
+        dash_path = _write_dashboard(store, args, stats=summary)
         print(f"Exported: {csv_path}, {json_path}")
         print(f"Dashboard: {dash_path}")
         if getattr(args, "publish", False):
-            _publish_store(store, args)
+            _publish_store(store, args, precomputed_stats=(args.lang, summary))
     finally:
+        client.close()
         store.close()
 
 
-def _publish_store(store: BirdfyStore, args: argparse.Namespace) -> None:
+def _publish_store(
+    store: BirdfyStore,
+    args: argparse.Namespace,
+    precomputed_stats: tuple[str, dict] | None = None,
+) -> None:
     r2_cfg = load_r2_config(getattr(args, "r2_config", PROJECT_DIR / ".birdfy-r2.json"))
     retention_days = getattr(args, "retention_days", None)
     if retention_days is None:
         retention_days = r2_cfg["retention_days"]
     publish_lang = getattr(args, "lang_explicit", None) or r2_cfg["lang"]
+    reusable_stats = precomputed_stats[1] if precomputed_stats and precomputed_stats[0] == publish_lang else None
     client = R2Client(
         endpoint=r2_cfg["endpoint"],
         bucket=r2_cfg["bucket"],
         access_key_id=r2_cfg["access_key_id"],
         secret_access_key=r2_cfg["secret_access_key"],
     )
-    res = publish_to_r2(
-        store,
-        out_dir=args.out_dir,
-        r2_client=client,
-        lang=publish_lang,
-        retention_days=retention_days,
-        dry_run=getattr(args, "dry_run", False),
-    )
+    try:
+        res = publish_to_r2(
+            store,
+            out_dir=args.out_dir,
+            r2_client=client,
+            lang=publish_lang,
+            retention_days=retention_days,
+            dry_run=getattr(args, "dry_run", False),
+            stats=reusable_stats,
+        )
+    finally:
+        client.close()
     prefix = "Dry-run publish" if getattr(args, "dry_run", False) else "Published"
     target = r2_cfg.get("public_url") or f"r2://{r2_cfg['bucket']}"
     print(
@@ -222,6 +256,7 @@ def cmd_download(args: argparse.Namespace) -> None:
             dash_path = _write_dashboard(store, args)
             print(f"Dashboard updated: {dash_path}")
     finally:
+        client.close()
         store.close()
 
 
@@ -322,6 +357,7 @@ def main() -> None:
 
     p_sync = sub.add_parser("sync", help="Sync devices, taxonomy, events & media, then build dashboard")
     p_sync.add_argument("--max-pages", type=int, default=200)
+    p_sync.add_argument("--full", action="store_true", default=False, help="Fetch full cloud history and refresh taxonomy instead of incremental sync")
     p_sync.add_argument("--media", choices=["pic", "video", "both", "none"], default="both")
     p_sync.add_argument("--media-limit", type=int, default=None)
     p_sync.add_argument("--include-non-birds", action="store_true", default=False)
