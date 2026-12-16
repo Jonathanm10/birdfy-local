@@ -10,7 +10,6 @@
       today: 'Today', yesterday: 'Yesterday',
       visits: n => `${n} ${n === 1 ? 'visit' : 'visits'}`,
       species: n => `${n} species`,
-      birds: n => `${n} birds`,
       position: (i, n) => `${i} of ${n}`,
       play: 'Play clip', still: 'Show photo', close: 'Close', newer: 'Newer capture', older: 'Older capture',
       open: (sp, when) => `Open ${sp}, ${when}`,
@@ -23,7 +22,6 @@
       today: 'Aujourd’hui', yesterday: 'Hier',
       visits: n => `${n} ${n === 1 ? 'visite' : 'visites'}`,
       species: n => `${n} ${n === 1 ? 'espèce' : 'espèces'}`,
-      birds: n => `${n} oiseaux`,
       position: (i, n) => `${i} sur ${n}`,
       play: 'Lire la vidéo', still: 'Voir la photo', close: 'Fermer', newer: 'Photo plus récente', older: 'Photo plus ancienne',
       open: (sp, when) => `Ouvrir ${sp}, ${when}`,
@@ -60,8 +58,8 @@
   function groupBySpecies(visits) {
     const groups = new Map();
     for (const visit of visits) {
-      if (!groups.has(visit.species)) groups.set(visit.species, []);
-      groups.get(visit.species).push(visit);
+      if (!groups.has(visit.speciesId)) groups.set(visit.speciesId, []);
+      groups.get(visit.speciesId).push(visit);
     }
     return [...groups].sort((a, b) => b[1].length - a[1].length);
   }
@@ -71,7 +69,7 @@
   const boxOf = e => e.box || { x: 0.3, y: 0.3, w: 0.4, h: 0.4 };
   const inFrame = ({box: b}) => b && b.x > 0.02 && b.y > 0.02 && b.x + b.w < 0.98 && b.y + b.h < 0.98;
 
-  function crop(e, aspect, pad) {
+  function crop(e, aspect, pad, src) {
     const b = boxOf(e);
     let rw = Math.max(b.w * pad, (b.h * pad * aspect) / FRAME);
     let rh = (rw * FRAME) / aspect;
@@ -81,7 +79,7 @@
     const rx = clamp(b.x + b.w / 2 - rw / 2, 0, 1 - rw);
     const ry = clamp(b.y + b.h / 2 - rh / 2, 0, 1 - rh);
     const pct = v => `${(v * 100).toFixed(2)}%`;
-    return `<span class="crop" style="aspect-ratio:${aspect}"><img src="${esc(e.pic || e.thumb)}" loading="lazy" decoding="async" alt=""
+    return `<span class="crop" style="aspect-ratio:${aspect}"><img src="${esc(src)}" loading="lazy" decoding="async" alt=""
       style="width:${pct(1 / rw)};height:${pct(1 / rh)};left:${pct(-rx / rw)};top:${pct(-ry / rh)}"></span>`;
   }
 
@@ -135,10 +133,9 @@
     </g>
   </svg>`;
 
-  const VIEWER_EXIT_MS = 150;
   const SWIPE_MIN_PX = 48;
   const scopes = new Map();
-  const viewer = { list: [], i: 0, video: false, returnFocus: null, clearTimer: 0 };
+  const viewer = { list: [], i: 0, video: false, returnFocus: null };
   const stage = $('#stage');
   const root = $('#carnet');
   const vwEl = $('#viewer');
@@ -160,7 +157,7 @@
       ? `<video controls autoplay playsinline ${still ? `poster="${esc(still)}"` : ''} src="${esc(e.video)}"></video>`
       : `<img src="${esc(still)}" ${e.thumb ? `style="background-image:url('${esc(e.thumb)}')"` : ''} alt="${esc(e.species)}">`;
     $('#vw-name').textContent = e.species;
-    $('#vw-when').textContent = [`${dayTitle(e.date)}, ${e.time}`, e.tracks > 1 ? T.birds(e.tracks) : '', T.position(viewer.i + 1, viewer.list.length)].filter(Boolean).join(' · ');
+    $('#vw-when').textContent = `${dayTitle(e.date)}, ${e.time} · ${T.position(viewer.i + 1, viewer.list.length)}`;
     const mode = $('#vw-mode');
     mode.hidden = !(e.video && still);
     mode.textContent = playing ? T.still : T.play;
@@ -169,7 +166,6 @@
   }
 
   function openViewer(list, i, video = false) {
-    clearTimeout(viewer.clearTimer);
     Object.assign(viewer, { list, i, video, returnFocus: document.activeElement });
     paintViewer();
     vwEl.classList.add('open');
@@ -187,7 +183,9 @@
     vwEl.setAttribute('aria-hidden', 'true');
     document.documentElement.classList.remove('vw-open');
     $('video', vwMedia)?.pause();
-    viewer.clearTimer = setTimeout(() => { vwMedia.innerHTML = ''; }, VIEWER_EXIT_MS);
+    Promise.allSettled(vwEl.getAnimations().map(animation => animation.finished)).then(() => {
+      if (!vwEl.classList.contains('open')) vwMedia.replaceChildren();
+    });
   }
 
   function stepViewer(delta) {
@@ -219,6 +217,7 @@
   document.addEventListener('keydown', e => {
     if (!vwEl.classList.contains('open')) return;
     if (e.key === 'Escape') closeViewer();
+    else if (e.target instanceof HTMLVideoElement) return;
     else if (e.key === 'ArrowLeft') stepViewer(-1);
     else if (e.key === 'ArrowRight') stepViewer(1);
     else return;
@@ -249,14 +248,14 @@
 
   function miniature(e) {
     return hasStill(e)
-      ? `<button class="tap" data-open="${e.id}" aria-label="${visitLabel(e)}">${crop(e, 1, 1.35)}${e.time}</button>`
+      ? `<button class="tap" data-open="${e.id}" aria-label="${visitLabel(e)}">${crop(e, 1, 1.35, e.thumb || e.pic)}${e.time}</button>`
       : `<button class="tap" data-open="${e.id}" aria-label="${videoLabel(e)}"><span class="crop clip" style="aspect-ratio:1">${playIcon}</span>${e.time}</button>`;
   }
 
-  function visitor(species, list) {
+  function visitor(speciesId, list) {
     const media = list.filter(hasMedia);
-    return `<details ${scope('sp:' + species, media)}>
-      <summary><span>${esc(species)}</span><span>${T.visits(list.length)}</span>${arrow}</summary>
+    return `<details ${scope('sp:' + speciesId, media)}>
+      <summary><span>${esc(list[0].species)}</span><span>${T.visits(list.length)}</span>${arrow}</summary>
       <div class="miniatures">${media.map(miniature).join('') || T.noPhotos}</div>
     </details>`;
   }
@@ -265,7 +264,8 @@
     const visits = DAY_VISITS.get(d);
     const featured = coverForDay(visits, d === TODAY_ISO);
     const caption = featured === visits[0] ? T.latest : T.featured;
-    const known = new Set(visits.filter(e => !e.generic).map(e => e.species)).size;
+    const groups = groupBySpecies(visits);
+    const known = groups.filter(([id]) => id !== 'Bird').length;
     return `<div ${scope(d, visits.filter(hasMedia))}>
       ${dateBar(d)}
       <div class="book-title">
@@ -274,14 +274,14 @@
         <p>${T.visits(visits.length)}${known ? ` · ${T.species(known)}` : ''}</p>
       </div>
       ${featured ? `<button class="book-cover tap-lg" data-open="${featured.id}" data-play aria-label="${videoLabel(featured)}">
-        ${crop(featured, 1.38, 1.36)}
+        ${crop(featured, 1.38, 1.36, featured.pic || featured.thumb)}
         <span class="legend">
           <span><small>${caption} · ${featured.time}</small>${esc(featured.species)}</span>
           <span class="player">${featured.video ? playIcon : expandIcon}</span>
         </span>
       </button>` : ''}
       <h2>${T.visitors}</h2>
-      ${groupBySpecies(visits).map(([species, list]) => visitor(species, list)).join('')}
+      ${groups.map(([id, list]) => visitor(id, list)).join('')}
     </div>`;
   }
 

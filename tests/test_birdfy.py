@@ -203,13 +203,22 @@ class TestDashboardDayView(unittest.TestCase):
         self.assertEqual([(v["date"], v["time"]) for v in visits], [("2026-12-15", "11:02"), ("2026-12-15", "11:00")])
         generic, great_tit = visits
         self.assertEqual(generic["species"], "Oiseau non identifié")
-        self.assertTrue(generic["generic"])
+        self.assertEqual(generic["species_id"], "Bird")
         self.assertIsNone(generic["box"])
         self.assertEqual(great_tit["species"], "Mésange charbonnière")
-        self.assertFalse(great_tit["generic"])
-        self.assertEqual(great_tit["tracks"], 2)
+        self.assertEqual(great_tit["species_id"], "Great Tit")
         self.assertEqual(great_tit["box"], {"x": 0.2, "y": 0.3, "w": 0.3, "h": 0.4, "steady": True})
         self.assertEqual((great_tit["thumb_path"], great_tit["pic_path"], great_tit["video_path"]), (None, None, None))
+
+    def test_partial_sync_after_language_change_keeps_one_species(self) -> None:
+        tags = [{"name": "Great Tit", "localizedKey": "sp_gt"}]
+        for i, (lang, label) in enumerate([("fr", "Mésange charbonnière"), ("en", "Great Tit")]):
+            self.store.upsert_taxonomy(tags, {"sp_gt": label}, lang=lang)
+            self.store.upsert_events("SN1", [_bird_event(str(i), BASE_ALERT_MS + i * 60_000, "Great Tit")], tz_name="UTC")
+
+        _, page = self._build(lang="en", visits=self.store.dashboard_visits(lang="en"))
+        self.assertEqual(len(page["visits"]), 2)
+        self.assertEqual({(v["speciesId"], v["species"]) for v in page["visits"]}, {("Great Tit", "Great Tit")})
 
     def test_visits_prefer_french_names_kept_by_an_older_database(self) -> None:
         db = self.root / "legacy.db"
@@ -268,7 +277,7 @@ class TestDashboardDayView(unittest.TestCase):
 
     def test_page_escapes_species_names(self) -> None:
         hostile = "</script><img src=x onerror=alert(1)>"
-        visit = {"date": "2026-12-15", "time": "11:00", "species": hostile, "generic": False, "tracks": 1, "box": None,
+        visit = {"date": "2026-12-15", "time": "11:00", "species": hostile, "species_id": "Great Tit", "box": None,
                  "thumb_path": None, "pic_path": None, "video_path": None}
 
         html, data = self._build(visits=[visit])

@@ -711,8 +711,8 @@ class BirdfyStore:
             SELECT
                 e.local_date,
                 substr(e.alert_iso_local, 12, 5) AS local_time,
-                COALESCE({preferred_french_name}e.primary_species_local, e.primary_species_en) AS species,
-                e.primary_species_en, e.track_count, e.raw_json,
+                COALESCE({preferred_french_name}NULLIF(t.name_local, t.name_en), e.primary_species_local, e.primary_species_en) AS species,
+                e.primary_species_en, e.raw_json,
                 e.local_thumb_path, e.local_pic_path, e.local_video_path
             FROM events e
             LEFT JOIN species_taxonomy t ON t.name_en = e.primary_species_en
@@ -720,17 +720,19 @@ class BirdfyStore:
             ORDER BY e.alert_time_ms DESC, e.alarm_id DESC
             """
         )
-        return [
-            {
+        labels = {"Bird": fallback}
+        visits = []
+        for r in rows:
+            species_id = r["primary_species_en"] or "Bird"
+            label = species_id if lang == "en" else r["species"]
+            visits.append({
                 "date": r["local_date"],
                 "time": r["local_time"],
-                "species": r["species"] or fallback,
-                "generic": r["primary_species_en"] in (None, "Bird"),
-                "tracks": r["track_count"],
+                "species_id": species_id,
+                "species": labels.setdefault(species_id, label),
                 "box": first_frame_bird_box(r["raw_json"], r["primary_species_en"]),
                 "thumb_path": r["local_thumb_path"],
                 "pic_path": r["local_pic_path"],
                 "video_path": r["local_video_path"],
-            }
-            for r in rows
-        ]
+            })
+        return visits
