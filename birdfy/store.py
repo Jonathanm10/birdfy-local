@@ -562,6 +562,7 @@ class BirdfyStore:
 
     def summary_stats(self, lang: str = "en") -> dict[str, Any]:
         non_bird_lbl = NON_BIRD_LABEL.get(lang, NON_BIRD_LABEL["en"])
+        bird_fallback = GENERIC_FALLBACKS.get(lang, GENERIC_FALLBACKS["en"])["Bird"]
         total_events = self.conn.execute("SELECT COUNT(*) FROM events").fetchone()[0]
         bird_events = self.conn.execute("SELECT COUNT(*) FROM events WHERE is_bird = 1").fetchone()[0]
         date_bounds = self.conn.execute(
@@ -574,7 +575,11 @@ class BirdfyStore:
                 """
                 SELECT
                     COALESCE(primary_species_en, ?) AS species_en,
-                    COALESCE(primary_species_local, primary_species_en, ?) AS species_local,
+                    CASE
+                        WHEN is_bird = 0 THEN ?
+                        WHEN primary_species_local IS NULL OR primary_species_local = 'Bird' THEN ?
+                        ELSE primary_species_local
+                    END AS species_local,
                     is_bird,
                     COUNT(*) AS visits,
                     ROUND(AVG(max_confidence), 1) AS avg_conf,
@@ -582,10 +587,10 @@ class BirdfyStore:
                     MIN(local_date) AS first_seen,
                     MAX(local_date) AS last_seen
                 FROM events
-                GROUP BY primary_species_en, primary_species_local, is_bird
+                GROUP BY primary_species_en, species_local, is_bird
                 ORDER BY is_bird DESC, visits DESC, species_local ASC
                 """,
-                (non_bird_lbl, non_bird_lbl),
+                (non_bird_lbl, non_bird_lbl, bird_fallback),
             ).fetchall()
         ]
 
@@ -597,11 +602,16 @@ class BirdfyStore:
                     local_date,
                     COUNT(*) AS total,
                     SUM(CASE WHEN is_bird = 1 THEN 1 ELSE 0 END) AS birds,
-                    COALESCE(primary_species_local, primary_species_en, 'Other') AS species_local
+                    CASE
+                        WHEN is_bird = 0 THEN ?
+                        WHEN primary_species_local IS NULL OR primary_species_local = 'Bird' THEN ?
+                        ELSE primary_species_local
+                    END AS species_local
                 FROM events
-                GROUP BY local_date, primary_species_local, primary_species_en
+                GROUP BY local_date, species_local
                 ORDER BY local_date ASC
-                """
+                """,
+                (non_bird_lbl, bird_fallback),
             ).fetchall()
         ]
 
@@ -613,12 +623,16 @@ class BirdfyStore:
                     local_hour,
                     COUNT(*) AS total,
                     SUM(CASE WHEN is_bird = 1 THEN 1 ELSE 0 END) AS birds,
-                    COALESCE(primary_species_local, primary_species_en, 'Other') AS species_local
+                    CASE
+                        WHEN primary_species_local IS NULL OR primary_species_local = 'Bird' THEN ?
+                        ELSE primary_species_local
+                    END AS species_local
                 FROM events
                 WHERE is_bird = 1
-                GROUP BY local_hour, primary_species_local, primary_species_en
+                GROUP BY local_hour, species_local
                 ORDER BY local_hour ASC
-                """
+                """,
+                (bird_fallback,),
             ).fetchall()
         ]
 
@@ -628,14 +642,18 @@ class BirdfyStore:
                 """
                 SELECT
                     alarm_id, alert_iso_local, local_date, local_hour,
-                    COALESCE(primary_species_local, primary_species_en, ?) AS species_local,
+                    CASE
+                        WHEN is_bird = 0 THEN ?
+                        WHEN primary_species_local IS NULL OR primary_species_local = 'Bird' THEN ?
+                        ELSE primary_species_local
+                    END AS species_local,
                     COALESCE(primary_species_en, '') AS species_en,
                     is_bird, max_confidence, track_count, frame_count
                 FROM events
                 ORDER BY alert_time_ms DESC
                 LIMIT 12
                 """,
-                (non_bird_lbl,),
+                (non_bird_lbl, bird_fallback),
             ).fetchall()
         ]
 
@@ -655,7 +673,10 @@ class BirdfyStore:
             """
             SELECT
                 alarm_id, alert_iso_local, local_date, local_hour,
-                COALESCE(primary_species_local, primary_species_en, 'Bird') AS species_local,
+                CASE
+                    WHEN primary_species_local IS NULL OR primary_species_local = 'Bird' THEN ?
+                    ELSE primary_species_local
+                END AS species_local,
                 COALESCE(primary_species_en, '') AS species_en,
                 track_count, frame_count,
                 local_thumb_path, local_pic_path, local_video_path
@@ -663,7 +684,8 @@ class BirdfyStore:
             WHERE is_bird = 1 AND (local_thumb_path IS NOT NULL OR local_pic_path IS NOT NULL)
             ORDER BY alert_time_ms DESC
             LIMIT 48
-            """
+            """,
+            (bird_fallback,),
         ).fetchall()
         gallery = []
         for gr in gallery_rows:

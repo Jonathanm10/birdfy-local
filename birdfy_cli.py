@@ -22,6 +22,7 @@ from birdfy.client import (
 )
 from birdfy.dashboard import build_dashboard_html
 from birdfy.media import sync_media
+from birdfy.publish import R2Client, load_r2_config, publish_to_r2
 from birdfy.store import BirdfyStore
 
 LAUNCHD_LABEL = "local.birdfy.sync"
@@ -80,6 +81,13 @@ def _write_dashboard(store: BirdfyStore, args: argparse.Namespace) -> Path:
 
 
 def cmd_sync(args: argparse.Namespace) -> None:
+    if getattr(args, "publish", False) and getattr(args, "lang_explicit", None) is None:
+        try:
+            r2_cfg = load_r2_config(getattr(args, "r2_config", PROJECT_DIR / ".birdfy-r2.json"))
+        except ValueError:
+            r2_cfg = None
+        if r2_cfg:
+            args.lang = r2_cfg["lang"]
     ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     print(f"[{ts}] Starting Birdfy sync (lang={args.lang})...")
     client = BirdfyClient(args.session, lang=args.lang)
@@ -130,6 +138,50 @@ def cmd_sync(args: argparse.Namespace) -> None:
         dash_path = _write_dashboard(store, args)
         print(f"Exported: {csv_path}, {json_path}")
         print(f"Dashboard: {dash_path}")
+        if getattr(args, "publish", False):
+            _publish_store(store, args)
+    finally:
+        store.close()
+
+
+def _publish_store(store: BirdfyStore, args: argparse.Namespace) -> None:
+    r2_cfg = load_r2_config(getattr(args, "r2_config", PROJECT_DIR / ".birdfy-r2.json"))
+    retention_days = getattr(args, "retention_days", None)
+    if retention_days is None:
+        retention_days = r2_cfg["retention_days"]
+    publish_lang = getattr(args, "lang_explicit", None) or r2_cfg["lang"]
+    client = R2Client(
+        endpoint=r2_cfg["endpoint"],
+        bucket=r2_cfg["bucket"],
+        access_key_id=r2_cfg["access_key_id"],
+        secret_access_key=r2_cfg["secret_access_key"],
+    )
+    res = publish_to_r2(
+        store,
+        out_dir=args.out_dir,
+        r2_client=client,
+        lang=publish_lang,
+        retention_days=retention_days,
+        dry_run=getattr(args, "dry_run", False),
+    )
+    prefix = "Dry-run publish" if getattr(args, "dry_run", False) else "Published"
+    target = r2_cfg.get("public_url") or f"r2://{r2_cfg['bucket']}"
+    print(
+        f"{prefix} -> {target} (lang={publish_lang}, retention={retention_days}d): "
+        f"+{res['media_uploaded']} media ({res['media_skipped']} unchanged), "
+        f"html={'updated' if res['html_uploaded'] else 'unchanged'}, "
+        f"-{res['deleted']} pruned ({res['total_remote_after']} remote objects)"
+    )
+
+
+def cmd_publish(args: argparse.Namespace) -> None:
+    db_path = Path(args.db)
+    if not db_path.is_file():
+        print(f"Database not found: {db_path}. Run `sync` first or pass a valid --db path.", file=sys.stderr)
+        sys.exit(1)
+    store = BirdfyStore(db_path)
+    try:
+        _publish_store(store, args)
     finally:
         store.close()
 
@@ -191,17 +243,23 @@ def cmd_schedule(args: argparse.Namespace) -> None:
         log_path.parent.mkdir(parents=True, exist_ok=True)
         LAUNCHD_PLIST.parent.mkdir(parents=True, exist_ok=True)
 
+        program_args = [
+            str(python_bin),
+            str(PROJECT_DIR / "birdfy_cli.py"),
+        ]
+        if getattr(args, "lang_explicit", None) is not None or not getattr(args, "publish", False):
+            program_args.extend(["--lang", args.lang])
+        program_args.extend([
+            "sync",
+            "--media",
+            args.media,
+        ])
+        if getattr(args, "publish", False):
+            program_args.append("--publish")
+
         plist_data = {
             "Label": LAUNCHD_LABEL,
-            "ProgramArguments": [
-                str(python_bin),
-                str(PROJECT_DIR / "birdfy_cli.py"),
-                "--lang",
-                args.lang,
-                "sync",
-                "--media",
-                args.media,
-            ],
+            "ProgramArguments": program_args,
             "WorkingDirectory": str(PROJECT_DIR),
             "StartInterval": int(args.interval),
             "RunAtLoad": False,
@@ -246,9 +304,9 @@ def main() -> None:
     parser.add_argument("--out-dir", default=str(PROJECT_DIR / "data"), help="Output directory for CSV/JSON/HTML/media")
     parser.add_argument(
         "--lang",
-        default="en",
+        default=None,
         choices=sorted(SUPPORTED_SPECIES_LANGS),
-        help="Language for species labels and dashboard UI (default: en)",
+        help="Language for species labels and dashboard UI (default: en, or R2 config lang for publish)",
     )
 
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -267,7 +325,16 @@ def main() -> None:
     p_sync.add_argument("--media", choices=["pic", "video", "both", "none"], default="both")
     p_sync.add_argument("--media-limit", type=int, default=None)
     p_sync.add_argument("--include-non-birds", action="store_true", default=False)
+    p_sync.add_argument("--publish", action="store_true", default=False, help="Publish dashboard & media to Cloudflare R2 after sync")
+    p_sync.add_argument("--r2-config", default=str(PROJECT_DIR / ".birdfy-r2.json"), help="Path to R2 config JSON")
+    p_sync.add_argument("--retention-days", type=int, default=None, help="Days of media to keep online (0 = keep all)")
     p_sync.set_defaults(func=cmd_sync)
+
+    p_pub = sub.add_parser("publish", help="Publish Carnet dashboard & recent bird media to private Cloudflare R2")
+    p_pub.add_argument("--r2-config", default=str(PROJECT_DIR / ".birdfy-r2.json"), help="Path to R2 config JSON")
+    p_pub.add_argument("--retention-days", type=int, default=None, help="Days of media to keep online (default from config or 90; 0 = all)")
+    p_pub.add_argument("--dry-run", action="store_true", default=False, help="Show what would be uploaded or pruned without modifying R2")
+    p_pub.set_defaults(func=cmd_publish)
 
     p_stats = sub.add_parser("stats", help="Print JSON summary stats from SQLite")
     p_stats.set_defaults(func=cmd_stats)
@@ -286,9 +353,13 @@ def main() -> None:
     p_sched.add_argument("action", choices=["install", "status", "uninstall"])
     p_sched.add_argument("--interval", type=int, default=3600, help="Sync interval in seconds (default: 3600)")
     p_sched.add_argument("--media", choices=["pic", "video", "both", "none"], default="both")
+    p_sched.add_argument("--publish", action="store_true", default=False, help="Also publish to R2 after each scheduled sync")
     p_sched.set_defaults(func=cmd_schedule)
 
     args = parser.parse_args()
+    args.lang_explicit = args.lang
+    if args.lang is None:
+        args.lang = "en"
     args.func(args)
 
 

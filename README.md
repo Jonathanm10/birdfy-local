@@ -80,7 +80,41 @@ python3 birdfy_cli.py --lang fr dashboard
 
 # Print JSON summary stats
 python3 birdfy_cli.py stats
+
+# Publish Carnet dashboard & recent bird media (default 90-day window) to private Cloudflare R2
+python3 birdfy_cli.py --lang fr publish --dry-run
+python3 birdfy_cli.py --lang fr publish
 ```
+
+## Private Family Hosting (Cloudflare R2 + Worker + Access)
+
+Share the dashboard securely over HTTPS without exposing your home network:
+
+1. Create a private R2 bucket (public `r2.dev` disabled) and an R2 API token scoped to that bucket.
+2. Save your local credentials in `.birdfy-r2.json` (`chmod 600`, gitignored):
+   ```json
+   {
+     "endpoint": "https://<account_id>.eu.r2.cloudflarestorage.com",
+     "bucket": "birdfy-dashboard",
+     "access_key_id": "...",
+     "secret_access_key": "...",
+     "retention_days": 90,
+     "lang": "fr",
+     "public_url": "https://birds.example.com"
+   }
+   ```
+3. Create a Cloudflare Access Self-Hosted application for your hostname (e.g., email one-time PIN allowlist).
+4. Copy `worker/wrangler.toml.example` to `worker/wrangler.toml` (gitignored), fill in your hostname, `ACCESS_TEAM_DOMAIN`, and `ACCESS_AUD`, then deploy:
+   ```bash
+   cd worker && npx wrangler deploy
+   ```
+5. Publish manually or automatically on each hourly sync:
+   ```bash
+   python3 birdfy_cli.py --lang fr sync --publish
+   python3 birdfy_cli.py --lang fr schedule install --interval 3600 --media both --publish
+   ```
+
+Only `index.html`, `thumbs/`, and bird `media/` within the retention window are uploaded; SQLite, CSV/JSON exports, and `.birdfy-session.json` remain strictly local.
 
 ## Automatic Hourly Sync
 

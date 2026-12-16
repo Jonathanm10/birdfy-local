@@ -36,6 +36,7 @@ UI_STRINGS: dict[str, dict[str, str]] = {
         "no_visits": "No visits",
         "play_video": "▶ Play video",
         "show_photo": "Show photo",
+        "video_badge": "▶ Video",
         "close": "Close",
         "stats_toggle": "Statistics and gallery",
     },
@@ -63,6 +64,7 @@ UI_STRINGS: dict[str, dict[str, str]] = {
         "no_visits": "Aucune visite",
         "play_video": "▶ Lire la vidéo",
         "show_photo": "Voir la photo",
+        "video_badge": "▶ Vidéo",
         "close": "Fermer",
         "stats_toggle": "Statistiques et galerie",
     },
@@ -178,12 +180,13 @@ def build_dashboard_html(
     for idx, item in enumerate(gallery_items):
         sp = item["species_local"]
         dot_c = color_map.get(sp, "var(--c1)")
-        dt_short = item["alert_iso_local"][5:16].replace("T", " ")
+        iso = item["alert_iso_local"]
+        dt_short = f"{iso[8:10]}/{iso[5:7]} {iso[11:16]}" if html_lang == "fr" else iso[5:16].replace("T", " ")
         thumb_src = html_lib.escape(item["thumb_url"])
         pic_src = html_lib.escape(item["pic_url"])
         vid_src = html_lib.escape(item["video_url"] or "")
         hidden_cls = " extra-hidden" if idx >= initial_visible else ""
-        vid_badge = '<span class="vid-badge">▶ MP4</span>' if item["video_url"] else ""
+        vid_badge = f'<span class="vid-badge">{html_lib.escape(ui["video_badge"])}</span>' if item["video_url"] else ""
         multi_badge = (
             f'<span class="multi-badge">×{item["track_count"]}</span>'
             if (item.get("track_count") or 0) > 1
@@ -711,9 +714,12 @@ const speciesColor = {{}};
 DATA.species_order.forEach((sp, i) => {{ speciesColor[sp] = COLORS[i % COLORS.length]; }});
 
 const S = DATA.stats;
+const formatIsoDate = d => DATA.lang === 'fr' && d && d.length >= 10
+  ? `${{d.slice(8, 10)}}/${{d.slice(5, 7)}}/${{d.slice(0, 4)}}`
+  : d;
 document.getElementById('date-range').textContent =
   S.first_date && S.last_date
-    ? `${{S.first_date}} → ${{S.last_date}} · ${{UI.active_days.replace('{{n}}', S.active_days)}}`
+    ? `${{formatIsoDate(S.first_date)}} → ${{formatIsoDate(S.last_date)}} · ${{UI.active_days.replace('{{n}}', S.active_days)}}`
     : UI.no_data;
 
 const peakStr = S.peak_hour ? `${{String(S.peak_hour.hour).padStart(2,'0')}}h–${{String(S.peak_hour.hour+1).padStart(2,'0')}}h` : '—';
@@ -809,7 +815,7 @@ function renderStackedBars(containerId, labels, seriesMap, order, formatX, tipTi
   }});
 }}
 
-renderStackedBars('daily-chart', DATA.days, DATA.day_series, DATA.species_order, d => d.slice(8, 10) + '/' + d.slice(5, 7), d => d, 660);
+renderStackedBars('daily-chart', DATA.days, DATA.day_series, DATA.species_order, d => d.slice(8, 10) + '/' + d.slice(5, 7), formatIsoDate, 660);
 renderStackedBars('hourly-chart', DATA.hours, DATA.hour_series, DATA.species_order, h => String(h).padStart(2, '0') + 'h', h => `${{String(h).padStart(2, '0')}}h00 – ${{String(h+1).padStart(2, '0')}}h00`, 360);
 
 const birdTotal = Math.max(1, S.bird_events);
