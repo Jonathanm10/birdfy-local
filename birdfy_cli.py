@@ -134,7 +134,9 @@ def cmd_sync(args: argparse.Namespace) -> None:
                 )
             )
             n_ev, n_birds = store.upsert_events(sn, events, tz_name=tz_name)
-            if start_time_ms is None and getattr(client, "last_iter_truncated", False) is not True:
+            if getattr(client, "last_iter_truncated", False) is True:
+                store.clear_device_backfill_complete(sn)
+            elif start_time_ms is None:
                 store.mark_device_backfill_complete(sn)
             print(f"Device {dev.get('deviceName') or sn} ({sn}, {region}): {n_ev} events ({n_birds} bird visits)")
 

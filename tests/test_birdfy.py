@@ -877,6 +877,47 @@ class TestPerformanceOptimizations(unittest.TestCase):
         sync_media(mclient, self.store, out_dir=self.root, media_types=("pic",), now_ms=now_ms)
         self.assertEqual(mclient.get_download_links.call_count, 1)
 
+    def test_capped_incremental_sync_clears_backfill_and_lang_switch_avoids_species_split(self) -> None:
+        client = mock.MagicMock(default_region="eu")
+        client.list_devices.return_value = [{"serialNumber": "SN1", "timezone": "UTC"}]
+        client.get_tag_list.return_value = [{"id": 10, "name": "Great Tit", "localizedKey": "sp_gt"}]
+
+        iter_starts: list[int | None] = []
+        def fake_iter(sn, region=None, start_time_ms=None, max_pages=200):
+            iter_starts.append(start_time_ms)
+            client.last_iter_truncated = max_pages == 1
+            return iter([_bird_event(f"e{len(iter_starts)}", BASE_ALERT_MS + len(iter_starts) * 60_000, "Great Tit")])
+        client.iter_events.side_effect = fake_iter
+        client.fetch_species_translations.side_effect = lambda lang: (
+            {"sp_gt": "Mésange charbonnière"} if lang == "fr" else {"sp_gt": "Great Tit"}
+        )
+
+        base_args = {
+            "session": "unused",
+            "db": str(self.root / "birdfy.db"),
+            "out_dir": str(self.root),
+            "media": "none",
+            "media_limit": None,
+            "include_non_birds": False,
+            "publish": False,
+            "full": False,
+        }
+        with mock.patch.object(birdfy_cli, "BirdfyClient", return_value=client), contextlib.redirect_stdout(io.StringIO()):
+            birdfy_cli.cmd_sync(Namespace(**base_args, lang="en", lang_explicit="en", max_pages=200))
+            birdfy_cli.cmd_sync(Namespace(**base_args, lang="fr", lang_explicit="fr", max_pages=1))
+            birdfy_cli.cmd_sync(Namespace(**base_args, lang="en", lang_explicit="en", max_pages=200))
+
+        self.assertEqual(iter_starts[0], None)
+        self.assertIsNotNone(iter_starts[1])
+        self.assertEqual(iter_starts[2], None)
+
+        check_store = BirdfyStore(self.root / "birdfy.db")
+        self.addCleanup(check_store.close)
+        en_species = [row["species_local"] for row in check_store.summary_stats(lang="en")["by_species"] if row["is_bird"]]
+        fr_species = [row["species_local"] for row in check_store.summary_stats(lang="fr")["by_species"] if row["is_bird"]]
+        self.assertEqual(en_species, ["Great Tit"])
+        self.assertEqual(fr_species, ["Mésange charbonnière"])
+
 
 if __name__ == "__main__":
     unittest.main()

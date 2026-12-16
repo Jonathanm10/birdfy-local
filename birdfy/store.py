@@ -72,6 +72,13 @@ CREATE TABLE IF NOT EXISTS sync_meta (
     value TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS species_names (
+    name_en TEXT NOT NULL,
+    lang TEXT NOT NULL,
+    name_local TEXT NOT NULL,
+    PRIMARY KEY (name_en, lang)
+);
+
 CREATE TABLE IF NOT EXISTS event_species (
     serial_number TEXT NOT NULL,
     alarm_id TEXT NOT NULL,
@@ -439,31 +446,35 @@ class BirdfyStore:
             """,
             rows,
         )
-        if lang != "en":
-            self.conn.execute(
+        name_rows = [(row[0], lang, row[4]) for row in rows if row[4]]
+        if name_rows:
+            self.conn.executemany(
                 """
-                UPDATE events
-                SET primary_species_local = (
-                    SELECT name_local FROM species_taxonomy
-                    WHERE name_en = events.primary_species_en AND name_local != name_en
-                )
-                WHERE primary_species_en IN (
-                    SELECT name_en FROM species_taxonomy WHERE name_local != name_en
-                )
-                """
+                INSERT INTO species_names (name_en, lang, name_local)
+                VALUES (?, ?, ?)
+                ON CONFLICT(name_en, lang) DO UPDATE SET name_local=excluded.name_local
+                """,
+                name_rows,
             )
-            self.conn.execute(
-                """
-                UPDATE event_species
-                SET species_local = (
-                    SELECT name_local FROM species_taxonomy
-                    WHERE name_en = event_species.species_en AND name_local != name_en
-                )
-                WHERE species_en IN (
-                    SELECT name_en FROM species_taxonomy WHERE name_local != name_en
-                )
-                """
+        self.conn.execute(
+            """
+            UPDATE events
+            SET primary_species_local = COALESCE(
+                (SELECT name_local FROM species_taxonomy WHERE name_en = events.primary_species_en),
+                primary_species_local
             )
+            WHERE primary_species_en IS NOT NULL
+            """
+        )
+        self.conn.execute(
+            """
+            UPDATE event_species
+            SET species_local = COALESCE(
+                (SELECT name_local FROM species_taxonomy WHERE name_en = event_species.species_en),
+                species_local
+            )
+            """
+        )
         if count > 0 and (lang == "en" or bool(translations)):
             self.conn.executemany(
                 "INSERT INTO sync_meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
@@ -518,6 +529,13 @@ class BirdfyStore:
     def mark_device_backfill_complete(self, serial_number: str) -> None:
         self.conn.execute(
             "INSERT INTO sync_meta (key, value) VALUES (?, '1') ON CONFLICT(key) DO UPDATE SET value='1'",
+            (f"events_backfill_complete:{serial_number}",),
+        )
+        self.conn.commit()
+
+    def clear_device_backfill_complete(self, serial_number: str) -> None:
+        self.conn.execute(
+            "DELETE FROM sync_meta WHERE key = ?",
             (f"events_backfill_complete:{serial_number}",),
         )
         self.conn.commit()
@@ -687,9 +705,22 @@ class BirdfyStore:
             csv_path.write_text("", encoding="utf-8")
         return csv_path, json_path
 
+    def _species_label_sql(self, lang: str) -> tuple[str, str, tuple[Any, ...]]:
+        if lang == "en":
+            return "", "e.primary_species_en", ()
+        tax_cols = {row["name"] for row in self.conn.execute("PRAGMA table_info(species_taxonomy)").fetchall()}
+        preferred_french_name = "t.name_fr, " if lang == "fr" and "name_fr" in tax_cols else ""
+        join_sql = (
+            "LEFT JOIN species_names sn ON sn.name_en = e.primary_species_en AND sn.lang = ? "
+            "LEFT JOIN species_taxonomy t ON t.name_en = e.primary_species_en"
+        )
+        expr_sql = f"COALESCE(sn.name_local, {preferred_french_name}NULLIF(t.name_local, t.name_en), e.primary_species_local, e.primary_species_en)"
+        return join_sql, expr_sql, (lang,)
+
     def summary_stats(self, lang: str = "en") -> dict[str, Any]:
         non_bird_lbl = NON_BIRD_LABEL.get(lang, NON_BIRD_LABEL["en"])
         bird_fallback = GENERIC_FALLBACKS.get(lang, GENERIC_FALLBACKS["en"])["Bird"]
+        join_sql, sp_expr, join_params = self._species_label_sql(lang)
         total_events = self.conn.execute("SELECT COUNT(*) FROM events").fetchone()[0]
         bird_events = self.conn.execute("SELECT COUNT(*) FROM events WHERE is_bird = 1").fetchone()[0]
         date_bounds = self.conn.execute(
@@ -699,88 +730,92 @@ class BirdfyStore:
         by_species = [
             dict(r)
             for r in self.conn.execute(
-                """
+                f"""
                 SELECT
-                    COALESCE(primary_species_en, ?) AS species_en,
+                    COALESCE(e.primary_species_en, ?) AS species_en,
                     CASE
-                        WHEN is_bird = 0 THEN ?
-                        WHEN primary_species_local IS NULL OR primary_species_local = 'Bird' THEN ?
-                        ELSE primary_species_local
+                        WHEN e.is_bird = 0 THEN ?
+                        WHEN {sp_expr} IS NULL OR {sp_expr} = 'Bird' THEN ?
+                        ELSE {sp_expr}
                     END AS species_local,
-                    is_bird,
+                    e.is_bird,
                     COUNT(*) AS visits,
-                    ROUND(AVG(max_confidence), 1) AS avg_conf,
-                    MAX(max_confidence) AS best_conf,
-                    MIN(local_date) AS first_seen,
-                    MAX(local_date) AS last_seen
-                FROM events
-                GROUP BY primary_species_en, species_local, is_bird
-                ORDER BY is_bird DESC, visits DESC, species_local ASC
+                    ROUND(AVG(e.max_confidence), 1) AS avg_conf,
+                    MAX(e.max_confidence) AS best_conf,
+                    MIN(e.local_date) AS first_seen,
+                    MAX(e.local_date) AS last_seen
+                FROM events e
+                {join_sql}
+                GROUP BY e.primary_species_en, species_local, e.is_bird
+                ORDER BY e.is_bird DESC, visits DESC, species_local ASC
                 """,
-                (non_bird_lbl, non_bird_lbl, bird_fallback),
+                (non_bird_lbl, non_bird_lbl, bird_fallback, *join_params),
             ).fetchall()
         ]
 
         by_day = [
             dict(r)
             for r in self.conn.execute(
-                """
+                f"""
                 SELECT
-                    local_date,
+                    e.local_date,
                     COUNT(*) AS total,
-                    SUM(CASE WHEN is_bird = 1 THEN 1 ELSE 0 END) AS birds,
+                    SUM(CASE WHEN e.is_bird = 1 THEN 1 ELSE 0 END) AS birds,
                     CASE
-                        WHEN is_bird = 0 THEN ?
-                        WHEN primary_species_local IS NULL OR primary_species_local = 'Bird' THEN ?
-                        ELSE primary_species_local
+                        WHEN e.is_bird = 0 THEN ?
+                        WHEN {sp_expr} IS NULL OR {sp_expr} = 'Bird' THEN ?
+                        ELSE {sp_expr}
                     END AS species_local
-                FROM events
-                GROUP BY local_date, species_local
-                ORDER BY local_date ASC
+                FROM events e
+                {join_sql}
+                GROUP BY e.local_date, species_local
+                ORDER BY e.local_date ASC
                 """,
-                (non_bird_lbl, bird_fallback),
+                (non_bird_lbl, bird_fallback, *join_params),
             ).fetchall()
         ]
 
         by_hour = [
             dict(r)
             for r in self.conn.execute(
-                """
+                f"""
                 SELECT
-                    local_hour,
+                    e.local_hour,
                     COUNT(*) AS total,
-                    SUM(CASE WHEN is_bird = 1 THEN 1 ELSE 0 END) AS birds,
+                    SUM(CASE WHEN e.is_bird = 1 THEN 1 ELSE 0 END) AS birds,
                     CASE
-                        WHEN primary_species_local IS NULL OR primary_species_local = 'Bird' THEN ?
-                        ELSE primary_species_local
+                        WHEN {sp_expr} IS NULL OR {sp_expr} = 'Bird' THEN ?
+                        ELSE {sp_expr}
                     END AS species_local
-                FROM events
-                WHERE is_bird = 1
-                GROUP BY local_hour, species_local
-                ORDER BY local_hour ASC
+                FROM events e
+                {join_sql}
+                WHERE e.is_bird = 1
+                GROUP BY e.local_hour, species_local
+                ORDER BY e.local_hour ASC
                 """,
-                (bird_fallback,),
+                (bird_fallback, *join_params),
             ).fetchall()
         ]
 
         recent = [
             dict(r)
             for r in self.conn.execute(
-                """
+                f"""
                 SELECT
-                    alarm_id, alert_iso_local, local_date, local_hour,
+                    e.alarm_id, e.alert_iso_local, e.local_date, e.local_hour,
                     CASE
-                        WHEN is_bird = 0 THEN ?
-                        WHEN primary_species_local IS NULL OR primary_species_local = 'Bird' THEN ?
-                        ELSE primary_species_local
+                        WHEN e.is_bird = 0 THEN ?
+                        WHEN {sp_expr} IS NULL OR {sp_expr} = 'Bird' THEN ?
+                        ELSE {sp_expr}
                     END AS species_local,
-                    COALESCE(primary_species_en, '') AS species_en,
-                    is_bird, max_confidence, track_count, frame_count
-                FROM events
-                ORDER BY alert_time_ms DESC
+                    COALESCE(e.primary_species_en, '') AS species_en,
+                    e.is_bird, e.max_confidence, e.track_count, e.frame_count
+                FROM events e
+                {join_sql}
+                ORDER BY e.alert_time_ms DESC
                 LIMIT 12
                 """,
-                (non_bird_lbl, bird_fallback),
+                (non_bird_lbl, bird_fallback, *join_params),
             ).fetchall()
         ]
 
@@ -797,22 +832,23 @@ class BirdfyStore:
         peak_hour = hour_totals.most_common(1)[0] if hour_totals else None
 
         gallery_rows = self.conn.execute(
-            """
+            f"""
             SELECT
-                alarm_id, alert_iso_local, local_date, local_hour,
+                e.alarm_id, e.alert_iso_local, e.local_date, e.local_hour,
                 CASE
-                    WHEN primary_species_local IS NULL OR primary_species_local = 'Bird' THEN ?
-                    ELSE primary_species_local
+                    WHEN {sp_expr} IS NULL OR {sp_expr} = 'Bird' THEN ?
+                    ELSE {sp_expr}
                 END AS species_local,
-                COALESCE(primary_species_en, '') AS species_en,
-                track_count, frame_count,
-                local_thumb_path, local_pic_path, local_video_path
-            FROM events
-            WHERE is_bird = 1 AND (local_thumb_path IS NOT NULL OR local_pic_path IS NOT NULL)
-            ORDER BY alert_time_ms DESC
+                COALESCE(e.primary_species_en, '') AS species_en,
+                e.track_count, e.frame_count,
+                e.local_thumb_path, e.local_pic_path, e.local_video_path
+            FROM events e
+            {join_sql}
+            WHERE e.is_bird = 1 AND (e.local_thumb_path IS NOT NULL OR e.local_pic_path IS NOT NULL)
+            ORDER BY e.alert_time_ms DESC
             LIMIT 48
             """,
-            (bird_fallback,),
+            (bird_fallback, *join_params),
         ).fetchall()
         gallery = []
         for gr in gallery_rows:
@@ -886,10 +922,8 @@ class BirdfyStore:
     def dashboard_visits(self, lang: str = "en", since_date: str | None = None) -> list[dict[str, Any]]:
         """Every bird visit, newest first, with its saved media paths, for the dashboard's day view."""
         fallback = GENERIC_FALLBACKS.get(lang, GENERIC_FALLBACKS["en"])["Bird"]
-        tax_cols = {row["name"] for row in self.conn.execute("PRAGMA table_info(species_taxonomy)").fetchall()}
-        # Databases from before name_local keep French names in name_fr, even after a later sync in English.
-        preferred_french_name = "t.name_fr, " if lang == "fr" and "name_fr" in tax_cols else ""
-        params: list[Any] = []
+        join_sql, sp_expr, join_params = self._species_label_sql(lang)
+        params: list[Any] = list(join_params)
         date_clause = ""
         if since_date:
             date_clause = "AND e.local_date >= ?"
@@ -900,11 +934,11 @@ class BirdfyStore:
                 e.serial_number, e.alarm_id,
                 e.local_date,
                 substr(e.alert_iso_local, 12, 5) AS local_time,
-                COALESCE({preferred_french_name}NULLIF(t.name_local, t.name_en), e.primary_species_local, e.primary_species_en) AS species,
+                {sp_expr} AS species,
                 e.primary_species_en, e.bird_box_json,
                 e.local_thumb_path, e.local_pic_path, e.local_video_path
             FROM events e
-            LEFT JOIN species_taxonomy t ON t.name_en = e.primary_species_en
+            {join_sql}
             WHERE e.is_bird = 1 {date_clause}
             ORDER BY e.alert_time_ms DESC, e.alarm_id DESC
             """,

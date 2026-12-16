@@ -35,8 +35,10 @@ def _download_atomic(url: str, dest: Path, http_pool: HTTPPool | None = None) ->
         tmp.replace(dest)
         return True, False
     except urllib.error.HTTPError as exc:
+        code = exc.code
+        exc.close()
         tmp.unlink(missing_ok=True)
-        return False, exc.code in (404, 410)
+        return False, code in (404, 410)
     except Exception:
         tmp.unlink(missing_ok=True)
         return False, False
