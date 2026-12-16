@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import worker from "../src/index.js";
+import { createWorker } from "../src/index.js";
+
+const FIXED_NOW_MS = Date.UTC(2026, 11, 16, 12, 0, 0);
+const FIXED_NOW_SEC = Math.floor(FIXED_NOW_MS / 1000);
 
 function b64url(bytes) {
   return Buffer.from(bytes).toString("base64").replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
@@ -55,12 +58,14 @@ test("worker enforces Access JWT, allowlists paths, and serves Range requests", 
   };
 
   try {
+    const worker = createWorker({ now: () => FIXED_NOW_MS });
     const env = {
       ACCESS_TEAM_DOMAIN: teamDomain,
       ACCESS_AUD: aud,
       BIRDFY_BUCKET: makeFakeBucket({
         "index.html": Buffer.from("<h1>Carnet</h1>"),
         "media/2026-12-16/clip.mp4": Buffer.from("0123456789abcdef"),
+        "media/2026-12-16/20261216_steller's_jay.mp4": Buffer.from("jay-clip"),
         "birdfy.db": Buffer.from("secret-db"),
       }),
     };
@@ -71,7 +76,7 @@ test("worker enforces Access JWT, allowlists paths, and serves Range requests", 
     const wrongAudJwt = await makeSignedJwt(privateKey, "test-kid-1", {
       iss: teamDomain,
       aud: ["other-aud"],
-      exp: Math.floor(Date.now() / 1000) + 300,
+      exp: FIXED_NOW_SEC + 300,
     });
     const forbidden = await worker.fetch(
       new Request("https://birds.example.com/", { headers: { "Cf-Access-Jwt-Assertion": wrongAudJwt } }),
@@ -82,7 +87,7 @@ test("worker enforces Access JWT, allowlists paths, and serves Range requests", 
     const validJwt = await makeSignedJwt(privateKey, "test-kid-1", {
       iss: teamDomain,
       aud: [aud],
-      exp: Math.floor(Date.now() / 1000) + 300,
+      exp: FIXED_NOW_SEC + 300,
     });
     const authHeaders = { "Cf-Access-Jwt-Assertion": validJwt };
 
@@ -91,6 +96,13 @@ test("worker enforces Access JWT, allowlists paths, and serves Range requests", 
     assert.equal(await indexResp.text(), "<h1>Carnet</h1>");
     assert.equal(indexResp.headers.get("X-Robots-Tag"), "noindex, nofollow, noarchive");
     assert.equal(indexResp.headers.get("Cache-Control"), "private, no-cache");
+
+    const apostropheResp = await worker.fetch(
+      new Request("https://birds.example.com/media/2026-12-16/20261216_steller%27s_jay.mp4", { headers: authHeaders }),
+      env,
+    );
+    assert.equal(apostropheResp.status, 200);
+    assert.equal(await apostropheResp.text(), "jay-clip");
 
     const blockedDb = await worker.fetch(new Request("https://birds.example.com/birdfy.db", { headers: authHeaders }), env);
     assert.equal(blockedDb.status, 404);

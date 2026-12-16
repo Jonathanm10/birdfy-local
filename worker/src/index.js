@@ -1,5 +1,7 @@
-const JWKS_TTL_MS = 5 * 60 * 1000;
-const ALLOWED_PATH_RE = /^(?:index\.html|thumbs\/[A-Za-z0-9._-]+\.(?:jpg|jpeg|png|webp)|media\/\d{4}-\d{2}-\d{2}\/[A-Za-z0-9._-]+\.(?:jpg|jpeg|png|webp|mp4))$/;
+const JWKS_CACHE_TTL_SECONDS = 300;
+const JWKS_TTL_MS = JWKS_CACHE_TTL_SECONDS * 1000;
+const JWT_CLOCK_SKEW_SECONDS = 60;
+const ALLOWED_PATH_RE = /^(?:index\.html|thumbs\/[A-Za-z0-9._'-]+\.(?:jpg|jpeg|png|webp)|media\/\d{4}-\d{2}-\d{2}\/[A-Za-z0-9._'-]+\.(?:jpg|jpeg|png|webp|mp4))$/;
 
 let jwksCache = { url: "", expiresAt: 0, keys: new Map() };
 
@@ -19,14 +21,13 @@ function decodeJsonSegment(segment) {
   return JSON.parse(new TextDecoder().decode(bytes));
 }
 
-async function fetchJwks(teamDomain, forceRefresh = false) {
+async function fetchJwks(teamDomain, nowMs, forceRefresh = false) {
   const certsUrl = `${teamDomain.replace(/\/+$/, "")}/cdn-cgi/access/certs`;
-  const now = Date.now();
-  if (!forceRefresh && jwksCache.url === certsUrl && now < jwksCache.expiresAt && jwksCache.keys.size > 0) {
+  if (!forceRefresh && jwksCache.url === certsUrl && nowMs < jwksCache.expiresAt && jwksCache.keys.size > 0) {
     return jwksCache.keys;
   }
 
-  const resp = await fetch(certsUrl, { cf: { cacheTtl: 300, cacheEverything: false } });
+  const resp = await fetch(certsUrl, { cf: { cacheTtl: JWKS_CACHE_TTL_SECONDS, cacheEverything: false } });
   if (!resp.ok) {
     throw new Error(`JWKS fetch failed (${resp.status})`);
   }
@@ -44,11 +45,11 @@ async function fetchJwks(teamDomain, forceRefresh = false) {
       keys.set(jwk.kid, cryptoKey);
     }
   }
-  jwksCache = { url: certsUrl, expiresAt: now + JWKS_TTL_MS, keys };
+  jwksCache = { url: certsUrl, expiresAt: nowMs + JWKS_TTL_MS, keys };
   return keys;
 }
 
-async function verifyAccessJwt(token, teamDomain, expectedAud) {
+async function verifyAccessJwt(token, teamDomain, expectedAud, nowMs) {
   const parts = token.split(".");
   if (parts.length !== 3) {
     throw new Error("Malformed JWT");
@@ -71,18 +72,18 @@ async function verifyAccessJwt(token, teamDomain, expectedAud) {
     throw new Error("JWT audience mismatch");
   }
 
-  const nowSec = Math.floor(Date.now() / 1000);
+  const nowSec = Math.floor(nowMs / 1000);
   if (typeof payload.exp !== "number" || payload.exp <= nowSec) {
     throw new Error("JWT expired");
   }
-  if (typeof payload.nbf === "number" && payload.nbf > nowSec + 60) {
+  if (typeof payload.nbf === "number" && payload.nbf > nowSec + JWT_CLOCK_SKEW_SECONDS) {
     throw new Error("JWT not yet valid");
   }
 
-  let keys = await fetchJwks(issuer, false);
+  let keys = await fetchJwks(issuer, nowMs, false);
   let key = keys.get(header.kid);
   if (!key) {
-    keys = await fetchJwks(issuer, true);
+    keys = await fetchJwks(issuer, nowMs, true);
     key = keys.get(header.kid);
   }
   if (!key) {
@@ -162,82 +163,86 @@ function applySecurityHeaders(headers, key) {
   }
 }
 
-export default {
-  async fetch(request, env) {
-    if (request.method !== "GET" && request.method !== "HEAD") {
-      return new Response("Method Not Allowed", {
-        status: 405,
-        headers: { Allow: "GET, HEAD" },
-      });
-    }
-
-    if (!env.ACCESS_TEAM_DOMAIN || !env.ACCESS_AUD || !env.BIRDFY_BUCKET) {
-      return new Response("Worker misconfigured", { status: 500 });
-    }
-
-    const jwt = request.headers.get("Cf-Access-Jwt-Assertion");
-    if (!jwt) {
-      return new Response("Unauthorized", { status: 401 });
-    }
-
-    try {
-      await verifyAccessJwt(jwt, env.ACCESS_TEAM_DOMAIN, env.ACCESS_AUD);
-    } catch {
-      return new Response("Forbidden", { status: 403 });
-    }
-
-    const url = new URL(request.url);
-    const key = resolveObjectKey(url.pathname);
-    if (!key) {
-      return new Response("Not Found", { status: 404 });
-    }
-
-    const headObj = await env.BIRDFY_BUCKET.head(key);
-    if (!headObj) {
-      return new Response("Not Found", { status: 404 });
-    }
-
-    const headers = new Headers();
-    headObj.writeHttpMetadata(headers);
-    if (!headers.has("Content-Type")) {
-      headers.set("Content-Type", contentTypeForKey(key));
-    }
-    headers.set("ETag", headObj.httpEtag);
-    applySecurityHeaders(headers, key);
-
-    const ifNoneMatch = request.headers.get("If-None-Match");
-    if (ifNoneMatch && ifNoneMatch === headObj.httpEtag) {
-      return new Response(null, { status: 304, headers });
-    }
-
-    if (request.method === "HEAD") {
-      headers.set("Content-Length", String(headObj.size));
-      return new Response(null, { status: 200, headers });
-    }
-
-    const rangeHeader = request.headers.get("Range");
-    if (rangeHeader) {
-      const parsed = parseSingleByteRange(rangeHeader, headObj.size);
-      if (!parsed) {
-        headers.set("Content-Range", `bytes */${headObj.size}`);
-        return new Response("Range Not Satisfiable", { status: 416, headers });
+export function createWorker({ now = () => Date.now() } = {}) {
+  return {
+    async fetch(request, env) {
+      if (request.method !== "GET" && request.method !== "HEAD") {
+        return new Response("Method Not Allowed", {
+          status: 405,
+          headers: { Allow: "GET, HEAD" },
+        });
       }
-      const rangedObj = await env.BIRDFY_BUCKET.get(key, {
-        range: { offset: parsed.start, length: parsed.length },
-      });
-      if (!rangedObj) {
+
+      if (!env.ACCESS_TEAM_DOMAIN || !env.ACCESS_AUD || !env.BIRDFY_BUCKET) {
+        return new Response("Worker misconfigured", { status: 500 });
+      }
+
+      const jwt = request.headers.get("Cf-Access-Jwt-Assertion");
+      if (!jwt) {
+        return new Response("Unauthorized", { status: 401 });
+      }
+
+      try {
+        await verifyAccessJwt(jwt, env.ACCESS_TEAM_DOMAIN, env.ACCESS_AUD, now());
+      } catch {
+        return new Response("Forbidden", { status: 403 });
+      }
+
+      const url = new URL(request.url);
+      const key = resolveObjectKey(url.pathname);
+      if (!key) {
         return new Response("Not Found", { status: 404 });
       }
-      headers.set("Content-Range", `bytes ${parsed.start}-${parsed.end}/${headObj.size}`);
-      headers.set("Content-Length", String(parsed.length));
-      return new Response(rangedObj.body, { status: 206, headers });
-    }
 
-    const fullObj = await env.BIRDFY_BUCKET.get(key);
-    if (!fullObj) {
-      return new Response("Not Found", { status: 404 });
-    }
-    headers.set("Content-Length", String(fullObj.size));
-    return new Response(fullObj.body, { status: 200, headers });
-  },
-};
+      const headObj = await env.BIRDFY_BUCKET.head(key);
+      if (!headObj) {
+        return new Response("Not Found", { status: 404 });
+      }
+
+      const headers = new Headers();
+      headObj.writeHttpMetadata(headers);
+      if (!headers.has("Content-Type")) {
+        headers.set("Content-Type", contentTypeForKey(key));
+      }
+      headers.set("ETag", headObj.httpEtag);
+      applySecurityHeaders(headers, key);
+
+      const ifNoneMatch = request.headers.get("If-None-Match");
+      if (ifNoneMatch && ifNoneMatch === headObj.httpEtag) {
+        return new Response(null, { status: 304, headers });
+      }
+
+      if (request.method === "HEAD") {
+        headers.set("Content-Length", String(headObj.size));
+        return new Response(null, { status: 200, headers });
+      }
+
+      const rangeHeader = request.headers.get("Range");
+      if (rangeHeader) {
+        const parsed = parseSingleByteRange(rangeHeader, headObj.size);
+        if (!parsed) {
+          headers.set("Content-Range", `bytes */${headObj.size}`);
+          return new Response("Range Not Satisfiable", { status: 416, headers });
+        }
+        const rangedObj = await env.BIRDFY_BUCKET.get(key, {
+          range: { offset: parsed.start, length: parsed.length },
+        });
+        if (!rangedObj) {
+          return new Response("Not Found", { status: 404 });
+        }
+        headers.set("Content-Range", `bytes ${parsed.start}-${parsed.end}/${headObj.size}`);
+        headers.set("Content-Length", String(parsed.length));
+        return new Response(rangedObj.body, { status: 206, headers });
+      }
+
+      const fullObj = await env.BIRDFY_BUCKET.get(key);
+      if (!fullObj) {
+        return new Response("Not Found", { status: 404 });
+      }
+      headers.set("Content-Length", String(fullObj.size));
+      return new Response(fullObj.body, { status: 200, headers });
+    },
+  };
+}
+
+export default createWorker();

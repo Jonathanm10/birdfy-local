@@ -81,6 +81,13 @@ def _write_dashboard(store: BirdfyStore, args: argparse.Namespace) -> Path:
 
 
 def cmd_sync(args: argparse.Namespace) -> None:
+    if getattr(args, "publish", False) and getattr(args, "lang_explicit", None) is None:
+        try:
+            r2_cfg = load_r2_config(getattr(args, "r2_config", PROJECT_DIR / ".birdfy-r2.json"))
+        except ValueError:
+            r2_cfg = None
+        if r2_cfg:
+            args.lang = r2_cfg["lang"]
     ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     print(f"[{ts}] Starting Birdfy sync (lang={args.lang})...")
     client = BirdfyClient(args.session, lang=args.lang)
@@ -168,7 +175,11 @@ def _publish_store(store: BirdfyStore, args: argparse.Namespace) -> None:
 
 
 def cmd_publish(args: argparse.Namespace) -> None:
-    store = BirdfyStore(args.db)
+    db_path = Path(args.db)
+    if not db_path.is_file():
+        print(f"Database not found: {db_path}. Run `sync` first or pass a valid --db path.", file=sys.stderr)
+        sys.exit(1)
+    store = BirdfyStore(db_path)
     try:
         _publish_store(store, args)
     finally:
@@ -235,12 +246,14 @@ def cmd_schedule(args: argparse.Namespace) -> None:
         program_args = [
             str(python_bin),
             str(PROJECT_DIR / "birdfy_cli.py"),
-            "--lang",
-            args.lang,
+        ]
+        if getattr(args, "lang_explicit", None) is not None or not getattr(args, "publish", False):
+            program_args.extend(["--lang", args.lang])
+        program_args.extend([
             "sync",
             "--media",
             args.media,
-        ]
+        ])
         if getattr(args, "publish", False):
             program_args.append("--publish")
 

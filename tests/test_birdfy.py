@@ -363,6 +363,7 @@ class TestR2Publish(unittest.TestCase):
             "thumbs/recent1.jpg": {"size": len(b"thumb-new"), "etag": _md5_hex(b"thumb-new")},
             "thumbs/old1.jpg": {"size": len(b"thumb-old"), "etag": _md5_hex(b"thumb-old")},
             "media/2026-08-01/stale.mp4": {"size": 10, "etag": "abc"},
+            "backups/keep-me.tar": {"size": 42, "etag": "xyz"},
         }
         fake_r2.put_file.side_effect = lambda key, path, cache_control=None: calls.append(("put_file", key))
         fake_r2.put_bytes.side_effect = lambda key, data, content_type=None, cache_control=None: calls.append(("put_bytes", key))
@@ -381,7 +382,7 @@ class TestR2Publish(unittest.TestCase):
         self.assertEqual(res["media_skipped"], 1)
         self.assertEqual(res["html_uploaded"], 1)
         self.assertEqual(res["deleted"], 2)
-        self.assertEqual(res["total_remote_after"], 3)
+        self.assertEqual(res["total_remote_after"], 4)
         self.assertEqual(calls[0], ("put_file", "media/2026-12-15/recent1.mp4"))
         self.assertEqual(calls[1], ("put_bytes", "index.html"))
         self.assertEqual(sorted(k for op, k in calls if op == "delete"), ["media/2026-08-01/stale.mp4", "thumbs/old1.jpg"])
@@ -435,7 +436,7 @@ class TestR2Publish(unittest.TestCase):
             f.write_bytes(b"data")
         self.store.update_event_media("SN1", "b1", thumb_path=str(thumb), video_path=str(vid))
 
-        html_bytes, _ = build_publish_bundle(self.store, self.root, lang="fr", retention_days=0)
+        html_bytes, _, _ = build_publish_bundle(self.store, self.root, lang="fr", retention_days=0)
         html = html_bytes.decode("utf-8")
         self.assertIn('<html lang="fr">', html)
         self.assertIn("▶ Vidéo", html)
@@ -446,6 +447,16 @@ class TestR2Publish(unittest.TestCase):
         self.assertEqual(data["visits"][0]["species"], "Oiseau non identifié")
         self.assertEqual(data["stats"]["by_day"][0]["species_local"], "Oiseau non identifié")
         self.assertNotIn("Other", [r["species_local"] for r in data["stats"]["by_day"]])
+
+    def test_publish_refuses_to_wipe_populated_bucket_from_empty_archive(self) -> None:
+        from birdfy.publish import publish_to_r2
+
+        fake_r2 = mock.MagicMock()
+        fake_r2.list_objects.return_value = {"index.html": {"size": 10, "etag": "a"}, "thumbs/x.jpg": {"size": 5, "etag": "b"}}
+        with self.assertRaises(RuntimeError):
+            publish_to_r2(self.store, out_dir=self.root, r2_client=fake_r2, lang="fr")
+        fake_r2.delete_object.assert_not_called()
+        fake_r2.put_bytes.assert_not_called()
 
 
 if __name__ == "__main__":

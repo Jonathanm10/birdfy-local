@@ -11,6 +11,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
@@ -20,6 +21,9 @@ from birdfy.dashboard import build_dashboard_html
 from birdfy.store import BirdfyStore
 
 DEFAULT_RETENTION_DAYS = 90
+DEFAULT_HTTP_TIMEOUT_SECONDS = 60
+DEFAULT_RETRY_ATTEMPTS = 2
+RETRY_BACKOFF_BASE_SECONDS = 0.5
 S3_NS = {"s3": "http://s3.amazonaws.com/doc/2006-03-01/"}
 
 
@@ -106,7 +110,9 @@ class R2Client:
         access_key_id: str,
         secret_access_key: str,
         region: str = "auto",
-        timeout: int = 60,
+        timeout: int = DEFAULT_HTTP_TIMEOUT_SECONDS,
+        sleeper: Callable[[float], None] = time.sleep,
+        now_fn: Callable[[], datetime] | None = None,
     ) -> None:
         self.endpoint = endpoint.rstrip("/")
         self.bucket = bucket
@@ -114,6 +120,8 @@ class R2Client:
         self.secret_access_key = secret_access_key
         self.region = region
         self.timeout = timeout
+        self.sleeper = sleeper
+        self.now_fn = now_fn or (lambda: datetime.now(timezone.utc))
         parsed = urllib.parse.urlparse(self.endpoint)
         self.host = parsed.netloc
 
@@ -126,7 +134,7 @@ class R2Client:
         extra_headers: dict[str, str] | None = None,
         now: datetime | None = None,
     ) -> dict[str, str]:
-        dt = now or datetime.now(timezone.utc)
+        dt = now or self.now_fn()
         amz_date = dt.strftime("%Y%m%dT%H%M%SZ")
         date_stamp = dt.strftime("%Y%m%d")
 
@@ -184,7 +192,7 @@ class R2Client:
         query_params: list[tuple[str, str]] | None = None,
         body: bytes = b"",
         extra_headers: dict[str, str] | None = None,
-        retries: int = 2,
+        retries: int = DEFAULT_RETRY_ATTEMPTS,
     ) -> bytes:
         params = query_params or []
         encoded_bucket = urllib.parse.quote(self.bucket, safe="-_.~")
@@ -213,13 +221,13 @@ class R2Client:
             except urllib.error.HTTPError as exc:
                 err_body = exc.read().decode("utf-8", errors="replace")[:300]
                 if exc.code >= 500 and attempt < retries:
-                    time.sleep(0.5 * (attempt + 1))
+                    self.sleeper(RETRY_BACKOFF_BASE_SECONDS * (attempt + 1))
                     last_exc = exc
                     continue
                 raise RuntimeError(f"R2 {method} {key or '/'} failed ({exc.code}): {err_body}") from exc
             except urllib.error.URLError as exc:
                 if attempt < retries:
-                    time.sleep(0.5 * (attempt + 1))
+                    self.sleeper(RETRY_BACKOFF_BASE_SECONDS * (attempt + 1))
                     last_exc = exc
                     continue
                 raise RuntimeError(f"R2 {method} {key or '/'} network error: {exc}") from exc
@@ -293,7 +301,7 @@ def build_publish_bundle(
     lang: str = "fr",
     retention_days: int = DEFAULT_RETENTION_DAYS,
     today: date | None = None,
-) -> tuple[bytes, dict[str, Path]]:
+) -> tuple[bytes, dict[str, Path], int]:
     """Build published Carnet HTML bytes and exact allowlisted media map for the retention window."""
     out_path = Path(out_dir)
     stats = store.summary_stats(lang=lang)
@@ -309,14 +317,19 @@ def build_publish_bundle(
         }
 
     media_files: dict[str, Path] = {}
+    referenced_media_count = 0
     for visit in visits:
         for field in ("thumb_path", "pic_path", "video_path"):
+            if visit.get(field):
+                referenced_media_count += 1
             resolved = _safe_relative_media_key(visit.get(field), out_path)
             if resolved:
                 media_files[resolved[0]] = resolved[1]
 
     for item in stats.get("gallery", []):
         for field in ("thumb_path", "local_pic_path", "local_video_path"):
+            if item.get(field):
+                referenced_media_count += 1
             resolved = _safe_relative_media_key(item.get(field), out_path)
             if resolved:
                 media_files[resolved[0]] = resolved[1]
@@ -330,7 +343,7 @@ def build_publish_bundle(
     finally:
         tmp_path.unlink(missing_ok=True)
 
-    return html_bytes, media_files
+    return html_bytes, media_files, referenced_media_count
 
 
 def publish_to_r2(
@@ -344,7 +357,7 @@ def publish_to_r2(
     today: date | None = None,
 ) -> dict[str, int]:
     """Incrementally sync allowlisted dashboard HTML and media to R2 and prune expired remote files."""
-    html_bytes, media_files = build_publish_bundle(
+    html_bytes, media_files, referenced_media_count = build_publish_bundle(
         store,
         out_dir=out_dir,
         lang=lang,
@@ -352,6 +365,14 @@ def publish_to_r2(
         today=today,
     )
     remote = r2_client.list_objects()
+    managed_remote_media = {k for k in remote if k.startswith(("thumbs/", "media/"))}
+    total_archive_events = store.conn.execute("SELECT COUNT(*) FROM events").fetchone()[0]
+    if (total_archive_events == 0 or (not media_files and referenced_media_count > 0)) and (
+        managed_remote_media or "index.html" in remote
+    ):
+        raise RuntimeError(
+            "Refusing to overwrite a populated R2 bucket from an empty archive or missing local media directory."
+        )
 
     to_upload: list[tuple[str, Path]] = []
     skipped = 0
@@ -370,7 +391,9 @@ def publish_to_r2(
     upload_html = not (existing_html and existing_html["size"] == len(html_bytes) and existing_html.get("etag") == html_etag)
 
     desired_keys = set(media_files.keys()) | {"index.html"}
-    to_delete = sorted(k for k in remote.keys() if k not in desired_keys)
+    to_delete = sorted(k for k in managed_remote_media if k not in desired_keys)
+    retained_unmanaged = len(remote.keys() - managed_remote_media - {"index.html"})
+    total_remote_after = len(desired_keys) + retained_unmanaged
 
     if dry_run:
         return {
@@ -378,7 +401,7 @@ def publish_to_r2(
             "media_skipped": skipped,
             "html_uploaded": 1 if upload_html else 0,
             "deleted": len(to_delete),
-            "total_remote_after": len(desired_keys),
+            "total_remote_after": total_remote_after,
         }
 
     if to_upload:
@@ -404,5 +427,5 @@ def publish_to_r2(
         "media_skipped": skipped,
         "html_uploaded": 1 if upload_html else 0,
         "deleted": len(to_delete),
-        "total_remote_after": len(desired_keys),
+        "total_remote_after": total_remote_after,
     }
