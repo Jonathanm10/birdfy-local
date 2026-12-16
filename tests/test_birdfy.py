@@ -412,6 +412,41 @@ class TestR2Publish(unittest.TestCase):
         self.assertIn("Credential=AKIAEXAMPLE/20261216/auto/s3/aws4_request", headers["Authorization"])
         self.assertIn("SignedHeaders=host;x-amz-content-sha256;x-amz-date", headers["Authorization"])
 
+    def test_french_frontend_uses_french_badges_dates_and_fallbacks(self) -> None:
+        from birdfy.publish import build_publish_bundle
+
+        self.store.upsert_events(
+            "SN1",
+            [
+                _bird_event("b1", BASE_ALERT_MS, None),
+                {
+                    "alarmID": "nb1",
+                    "alertTime": BASE_ALERT_MS + 60_000,
+                    "eventType": "motion",
+                    "aiResult": {"status": 0, "result": []},
+                },
+            ],
+            tz_name="UTC",
+        )
+        thumb = self.root / "thumbs" / "b1.jpg"
+        vid = self.root / "media" / "2026-12-15" / "b1.mp4"
+        for f in (thumb, vid):
+            f.parent.mkdir(parents=True, exist_ok=True)
+            f.write_bytes(b"data")
+        self.store.update_event_media("SN1", "b1", thumb_path=str(thumb), video_path=str(vid))
+
+        html_bytes, _ = build_publish_bundle(self.store, self.root, lang="fr", retention_days=0)
+        html = html_bytes.decode("utf-8")
+        self.assertIn('<html lang="fr">', html)
+        self.assertIn("▶ Vidéo", html)
+        self.assertIn("15/12 10:00", html)
+        self.assertNotIn("▶ MP4", html)
+        data = _page_data(html)
+        self.assertEqual(data["lang"], "fr")
+        self.assertEqual(data["visits"][0]["species"], "Oiseau non identifié")
+        self.assertEqual(data["stats"]["by_day"][0]["species_local"], "Oiseau non identifié")
+        self.assertNotIn("Other", [r["species_local"] for r in data["stats"]["by_day"]])
+
 
 if __name__ == "__main__":
     unittest.main()

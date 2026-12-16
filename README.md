@@ -99,6 +99,7 @@ Share the dashboard securely over HTTPS without exposing your home network:
      "access_key_id": "...",
      "secret_access_key": "...",
      "retention_days": 90,
+     "lang": "fr",
      "public_url": "https://birds.example.com"
    }
    ```

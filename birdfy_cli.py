@@ -142,6 +142,7 @@ def _publish_store(store: BirdfyStore, args: argparse.Namespace) -> None:
     retention_days = getattr(args, "retention_days", None)
     if retention_days is None:
         retention_days = r2_cfg["retention_days"]
+    publish_lang = getattr(args, "lang_explicit", None) or r2_cfg["lang"]
     client = R2Client(
         endpoint=r2_cfg["endpoint"],
         bucket=r2_cfg["bucket"],
@@ -152,14 +153,14 @@ def _publish_store(store: BirdfyStore, args: argparse.Namespace) -> None:
         store,
         out_dir=args.out_dir,
         r2_client=client,
-        lang=args.lang,
+        lang=publish_lang,
         retention_days=retention_days,
         dry_run=getattr(args, "dry_run", False),
     )
     prefix = "Dry-run publish" if getattr(args, "dry_run", False) else "Published"
     target = r2_cfg.get("public_url") or f"r2://{r2_cfg['bucket']}"
     print(
-        f"{prefix} -> {target} (retention={retention_days}d): "
+        f"{prefix} -> {target} (lang={publish_lang}, retention={retention_days}d): "
         f"+{res['media_uploaded']} media ({res['media_skipped']} unchanged), "
         f"html={'updated' if res['html_uploaded'] else 'unchanged'}, "
         f"-{res['deleted']} pruned ({res['total_remote_after']} remote objects)"
@@ -290,9 +291,9 @@ def main() -> None:
     parser.add_argument("--out-dir", default=str(PROJECT_DIR / "data"), help="Output directory for CSV/JSON/HTML/media")
     parser.add_argument(
         "--lang",
-        default="en",
+        default=None,
         choices=sorted(SUPPORTED_SPECIES_LANGS),
-        help="Language for species labels and dashboard UI (default: en)",
+        help="Language for species labels and dashboard UI (default: en, or R2 config lang for publish)",
     )
 
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -343,6 +344,9 @@ def main() -> None:
     p_sched.set_defaults(func=cmd_schedule)
 
     args = parser.parse_args()
+    args.lang_explicit = args.lang
+    if args.lang is None:
+        args.lang = "en"
     args.func(args)
 
 

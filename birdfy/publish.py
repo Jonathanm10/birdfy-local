@@ -91,6 +91,7 @@ def load_r2_config(config_path: str | Path) -> dict[str, Any]:
         "access_key_id": str(access_key_id),
         "secret_access_key": str(secret_access_key),
         "retention_days": int(cfg.get("retention_days", DEFAULT_RETENTION_DAYS)),
+        "lang": str(cfg.get("lang") or "fr"),
         "public_url": cfg.get("public_url"),
     }
 
