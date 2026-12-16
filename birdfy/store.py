@@ -1,0 +1,639 @@
+from __future__ import annotations
+
+import csv
+import json
+import sqlite3
+from collections import Counter
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+from zoneinfo import ZoneInfo
+
+SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS devices (
+    serial_number TEXT PRIMARY KEY,
+    device_id INTEGER,
+    device_name TEXT,
+    product_code TEXT,
+    region TEXT,
+    timezone TEXT,
+    firmware TEXT,
+    raw_json TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS species_taxonomy (
+    name_en TEXT PRIMARY KEY,
+    tag_id INTEGER,
+    tag_key TEXT,
+    localized_key TEXT,
+    name_local TEXT,
+    wiki_url TEXT,
+    cover_url TEXT
+);
+
+CREATE TABLE IF NOT EXISTS events (
+    serial_number TEXT NOT NULL,
+    alarm_id TEXT NOT NULL,
+    alert_time_ms INTEGER NOT NULL,
+    alert_iso_local TEXT NOT NULL,
+    local_date TEXT NOT NULL,
+    local_hour INTEGER NOT NULL,
+    local_weekday INTEGER NOT NULL,
+    event_type INTEGER,
+    is_bird INTEGER NOT NULL DEFAULT 0,
+    primary_species_en TEXT,
+    primary_species_local TEXT,
+    all_species_json TEXT,
+    max_confidence REAL,
+    avg_confidence REAL,
+    track_count INTEGER NOT NULL DEFAULT 0,
+    frame_count INTEGER NOT NULL DEFAULT 0,
+    ai_status TEXT,
+    video_mode TEXT,
+    pic_key TEXT,
+    record_dir TEXT,
+    record_url TEXT,
+    ai_record_dir TEXT,
+    local_pic_path TEXT,
+    local_thumb_path TEXT,
+    local_video_path TEXT,
+    candidates_json TEXT,
+    raw_json TEXT NOT NULL,
+    PRIMARY KEY (serial_number, alarm_id)
+);
+
+CREATE TABLE IF NOT EXISTS event_species (
+    serial_number TEXT NOT NULL,
+    alarm_id TEXT NOT NULL,
+    species_en TEXT NOT NULL,
+    species_local TEXT NOT NULL,
+    category TEXT NOT NULL,
+    max_confidence REAL,
+    frame_hits INTEGER NOT NULL DEFAULT 0,
+    track_ids_json TEXT,
+    PRIMARY KEY (serial_number, alarm_id, species_en)
+);
+
+CREATE INDEX IF NOT EXISTS idx_events_time ON events (alert_time_ms DESC);
+CREATE INDEX IF NOT EXISTS idx_events_date ON events (local_date);
+CREATE INDEX IF NOT EXISTS idx_events_species ON events (primary_species_en);
+"""
+
+GENERIC_FALLBACKS: dict[str, dict[str, str]] = {
+    "fr": {
+        "Bird": "Oiseau non identifié",
+        "Birds": "Oiseaux",
+        "Squirrel": "Écureuil",
+        "Person": "Personne",
+        "Cat": "Chat",
+        "Dog": "Chien",
+    },
+    "en": {
+        "Bird": "Unidentified Bird",
+        "Birds": "Birds",
+        "Squirrel": "Squirrel",
+        "Person": "Person",
+        "Cat": "Cat",
+        "Dog": "Dog",
+    },
+}
+
+NON_BIRD_LABEL = {
+    "fr": "Mouvement sans oiseau",
+    "en": "Motion (no bird)",
+}
+
+
+def parse_event_ai(raw_event: dict[str, Any]) -> dict[str, Any]:
+    """Extract normalized AI detection metadata from a Birdfy event payload."""
+    desc: dict[str, Any] = {}
+    raw_desc = raw_event.get("description")
+    if isinstance(raw_desc, str) and raw_desc.strip():
+        try:
+            desc = json.loads(raw_desc)
+        except json.JSONDecodeError:
+            desc = {}
+    elif isinstance(raw_desc, dict):
+        desc = raw_desc
+
+    ai_labels = desc.get("aiLabels")
+    if not isinstance(ai_labels, dict):
+        ai_labels = {}
+
+    species_stats: dict[str, dict[str, Any]] = {}
+    all_tracks: set[str] = set()
+    all_confidences: list[float] = []
+    is_bird = False
+
+    for _ts_key, frame_groups in ai_labels.items():
+        if not isinstance(frame_groups, list):
+            continue
+        for group in frame_groups:
+            if not isinstance(group, dict):
+                continue
+            category = str(group.get("name") or "unknown").lower()
+            objects = group.get("objects") or []
+            if category == "bird":
+                is_bird = True
+            if not objects and category == "bird":
+                st = species_stats.setdefault(
+                    "Bird",
+                    {"category": "bird", "confidences": [], "hits": 0, "tracks": set()},
+                )
+                st["hits"] += 1
+                continue
+            for obj in objects:
+                if not isinstance(obj, dict):
+                    continue
+                sp = str(obj.get("desc") or "").strip()
+                if not sp:
+                    sp = "Bird" if category == "bird" else category.title()
+                conf_raw = obj.get("confidence")
+                conf = float(conf_raw) if isinstance(conf_raw, (int, float)) else None
+                track = str(obj.get("track") or "").strip()
+                if track:
+                    all_tracks.add(track)
+                if conf is not None:
+                    all_confidences.append(conf)
+                st = species_stats.setdefault(
+                    sp,
+                    {"category": category, "confidences": [], "hits": 0, "tracks": set()},
+                )
+                st["hits"] += 1
+                if conf is not None:
+                    st["confidences"].append(conf)
+                if track:
+                    st["tracks"].add(track)
+
+    primary_species = None
+    if species_stats:
+        def rank_key(item: tuple[str, dict[str, Any]]) -> tuple[int, int, int, float]:
+            name, st = item
+            is_specific_bird = 1 if (st["category"] == "bird" and name.lower() != "bird") else 0
+            is_any_bird = 1 if st["category"] == "bird" else 0
+            max_c = max(st["confidences"]) if st["confidences"] else -1.0
+            return (is_specific_bird, is_any_bird, st["hits"], max_c)
+
+        primary_species = max(species_stats.items(), key=rank_key)[0]
+
+    return {
+        "desc": desc,
+        "is_bird": is_bird,
+        "primary_species": primary_species,
+        "species_stats": species_stats,
+        "max_confidence": max(all_confidences) if all_confidences else None,
+        "avg_confidence": (sum(all_confidences) / len(all_confidences)) if all_confidences else None,
+        "track_count": len(all_tracks) if all_tracks else (1 if is_bird else 0),
+        "frame_count": len(ai_labels),
+    }
+
+
+def _resolve_tz(tz_name: str | None):
+    if tz_name:
+        try:
+            return ZoneInfo(tz_name)
+        except Exception:
+            pass
+    return datetime.now().astimezone().tzinfo or timezone.utc
+
+
+class BirdfyStore:
+    def __init__(self, db_path: str | Path = "data/birdfy.db") -> None:
+        self.db_path = Path(db_path)
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self.conn = sqlite3.connect(self.db_path)
+        self.conn.row_factory = sqlite3.Row
+        self.conn.executescript(SCHEMA_SQL)
+        self._migrate()
+        self.conn.commit()
+
+    def _migrate(self) -> None:
+        # Backwards-compatible migrations for DBs created with earlier column names
+        ev_cols = {row["name"] for row in self.conn.execute("PRAGMA table_info(events)").fetchall()}
+        for col in ("local_pic_path", "local_thumb_path", "local_video_path", "primary_species_local"):
+            if col not in ev_cols:
+                self.conn.execute(f"ALTER TABLE events ADD COLUMN {col} TEXT")
+        if "primary_species_fr" in ev_cols:
+            self.conn.execute(
+                "UPDATE events SET primary_species_local = COALESCE(primary_species_local, primary_species_fr)"
+            )
+
+        tax_cols = {row["name"] for row in self.conn.execute("PRAGMA table_info(species_taxonomy)").fetchall()}
+        if "name_local" not in tax_cols:
+            self.conn.execute("ALTER TABLE species_taxonomy ADD COLUMN name_local TEXT")
+            if "name_fr" in tax_cols:
+                self.conn.execute("UPDATE species_taxonomy SET name_local = COALESCE(name_local, name_fr)")
+
+        es_cols = {row["name"] for row in self.conn.execute("PRAGMA table_info(event_species)").fetchall()}
+        if "species_fr" in es_cols:
+            self.conn.executescript(
+                """
+                DROP TABLE event_species;
+                CREATE TABLE event_species (
+                    serial_number TEXT NOT NULL,
+                    alarm_id TEXT NOT NULL,
+                    species_en TEXT NOT NULL,
+                    species_local TEXT NOT NULL,
+                    category TEXT NOT NULL,
+                    max_confidence REAL,
+                    frame_hits INTEGER NOT NULL DEFAULT 0,
+                    track_ids_json TEXT,
+                    PRIMARY KEY (serial_number, alarm_id, species_en)
+                );
+                """
+            )
+
+    def close(self) -> None:
+        self.conn.close()
+
+    def update_event_media(
+        self,
+        serial_number: str,
+        alarm_id: str,
+        pic_path: str | None = None,
+        thumb_path: str | None = None,
+        video_path: str | None = None,
+    ) -> None:
+        self.conn.execute(
+            """
+            UPDATE events SET
+                local_pic_path = COALESCE(?, local_pic_path),
+                local_thumb_path = COALESCE(?, local_thumb_path),
+                local_video_path = COALESCE(?, local_video_path)
+            WHERE serial_number = ? AND alarm_id = ?
+            """,
+            (pic_path, thumb_path, video_path, serial_number, alarm_id),
+        )
+        self.conn.commit()
+
+    def upsert_device(self, device: dict[str, Any]) -> None:
+        now_iso = datetime.now(timezone.utc).isoformat()
+        self.conn.execute(
+            """
+            INSERT INTO devices (
+                serial_number, device_id, device_name, product_code,
+                region, timezone, firmware, raw_json, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(serial_number) DO UPDATE SET
+                device_id=excluded.device_id,
+                device_name=excluded.device_name,
+                product_code=excluded.product_code,
+                region=excluded.region,
+                timezone=excluded.timezone,
+                firmware=excluded.firmware,
+                raw_json=excluded.raw_json,
+                updated_at=excluded.updated_at
+            """,
+            (
+                device["serialNumber"],
+                device.get("deviceID"),
+                device.get("deviceName"),
+                device.get("productCode"),
+                device.get("region"),
+                device.get("timezone"),
+                device.get("currentFirmware"),
+                json.dumps(device, ensure_ascii=False),
+                now_iso,
+            ),
+        )
+        self.conn.commit()
+
+    def upsert_taxonomy(
+        self, tags: list[dict[str, Any]], translations: dict[str, str], lang: str = "en"
+    ) -> int:
+        fallbacks = GENERIC_FALLBACKS.get(lang, GENERIC_FALLBACKS["en"])
+        rows = []
+        count = 0
+        for t in tags:
+            name_en = str(t.get("name") or "").strip()
+            if not name_en:
+                continue
+            loc_key = str(t.get("localizedKey") or "").strip()
+            name_local = translations.get(loc_key) or fallbacks.get(name_en) or name_en
+            rows.append(
+                (
+                    name_en,
+                    t.get("id"),
+                    t.get("key"),
+                    loc_key,
+                    name_local,
+                    t.get("wikiUrl"),
+                    t.get("cover_url") or t.get("coverUrl"),
+                )
+            )
+            count += 1
+        for en, loc in fallbacks.items():
+            rows.append((en, None, None, None, loc, None, None))
+
+        self.conn.executemany(
+            """
+            INSERT INTO species_taxonomy (
+                name_en, tag_id, tag_key, localized_key, name_local, wiki_url, cover_url
+            ) VALUES (?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(name_en) DO UPDATE SET
+                tag_id=COALESCE(excluded.tag_id, species_taxonomy.tag_id),
+                tag_key=COALESCE(excluded.tag_key, species_taxonomy.tag_key),
+                localized_key=COALESCE(excluded.localized_key, species_taxonomy.localized_key),
+                name_local=excluded.name_local,
+                wiki_url=COALESCE(excluded.wiki_url, species_taxonomy.wiki_url),
+                cover_url=COALESCE(excluded.cover_url, species_taxonomy.cover_url)
+            """,
+            rows,
+        )
+        self.conn.commit()
+        return count
+
+    def get_species_lookup(self) -> dict[str, str]:
+        cur = self.conn.execute("SELECT name_en, name_local FROM species_taxonomy")
+        return {row["name_en"]: (row["name_local"] or row["name_en"]) for row in cur.fetchall()}
+
+    def upsert_events(
+        self, serial_number: str, events: list[dict[str, Any]], tz_name: str | None = None
+    ) -> tuple[int, int]:
+        tz = _resolve_tz(tz_name)
+        sp_lookup = self.get_species_lookup()
+        inserted_or_updated = 0
+        bird_events = 0
+
+        for ev in events:
+            alarm_id = str(ev.get("alarmId") or "")
+            alert_ms = int(ev.get("alertTime") or 0)
+            if not alarm_id or not alert_ms:
+                continue
+
+            dt_local = datetime.fromtimestamp(alert_ms / 1000.0, tz=timezone.utc).astimezone(tz)
+            parsed = parse_event_ai(ev)
+            desc = parsed["desc"]
+            primary_en = parsed["primary_species"]
+            primary_local = sp_lookup.get(primary_en, primary_en) if primary_en else None
+            species_list_en = list(parsed["species_stats"].keys())
+
+            if parsed["is_bird"]:
+                bird_events += 1
+
+            self.conn.execute(
+                """
+                INSERT INTO events (
+                    serial_number, alarm_id, alert_time_ms, alert_iso_local,
+                    local_date, local_hour, local_weekday, event_type, is_bird,
+                    primary_species_en, primary_species_local, all_species_json,
+                    max_confidence, avg_confidence, track_count, frame_count,
+                    ai_status, video_mode, pic_key, record_dir, record_url,
+                    ai_record_dir, candidates_json, raw_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(serial_number, alarm_id) DO UPDATE SET
+                    alert_time_ms=excluded.alert_time_ms,
+                    alert_iso_local=excluded.alert_iso_local,
+                    local_date=excluded.local_date,
+                    local_hour=excluded.local_hour,
+                    local_weekday=excluded.local_weekday,
+                    is_bird=excluded.is_bird,
+                    primary_species_en=excluded.primary_species_en,
+                    primary_species_local=excluded.primary_species_local,
+                    all_species_json=excluded.all_species_json,
+                    max_confidence=excluded.max_confidence,
+                    avg_confidence=excluded.avg_confidence,
+                    track_count=excluded.track_count,
+                    frame_count=excluded.frame_count,
+                    ai_status=excluded.ai_status,
+                    video_mode=excluded.video_mode,
+                    pic_key=excluded.pic_key,
+                    record_dir=excluded.record_dir,
+                    record_url=excluded.record_url,
+                    ai_record_dir=excluded.ai_record_dir,
+                    candidates_json=excluded.candidates_json,
+                    raw_json=excluded.raw_json
+                """,
+                (
+                    serial_number,
+                    alarm_id,
+                    alert_ms,
+                    dt_local.isoformat(timespec="seconds"),
+                    dt_local.strftime("%Y-%m-%d"),
+                    dt_local.hour,
+                    dt_local.weekday(),
+                    ev.get("type"),
+                    1 if parsed["is_bird"] else 0,
+                    primary_en,
+                    primary_local,
+                    json.dumps(species_list_en, ensure_ascii=False),
+                    parsed["max_confidence"],
+                    parsed["avg_confidence"],
+                    parsed["track_count"],
+                    parsed["frame_count"],
+                    ev.get("aiRecognitionStatus"),
+                    ev.get("videoMode"),
+                    ev.get("pic"),
+                    desc.get("recordDir"),
+                    desc.get("recordUrl"),
+                    desc.get("aiRecordDir"),
+                    json.dumps(ev.get("candidates"), ensure_ascii=False)
+                    if ev.get("candidates") is not None
+                    else None,
+                    json.dumps(ev, ensure_ascii=False),
+                ),
+            )
+
+            self.conn.execute(
+                "DELETE FROM event_species WHERE serial_number = ? AND alarm_id = ?",
+                (serial_number, alarm_id),
+            )
+            for sp_en, st in parsed["species_stats"].items():
+                sp_local = sp_lookup.get(sp_en, sp_en)
+                max_c = max(st["confidences"]) if st["confidences"] else None
+                self.conn.execute(
+                    """
+                    INSERT INTO event_species (
+                        serial_number, alarm_id, species_en, species_local,
+                        category, max_confidence, frame_hits, track_ids_json
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        serial_number,
+                        alarm_id,
+                        sp_en,
+                        sp_local,
+                        st["category"],
+                        max_c,
+                        st["hits"],
+                        json.dumps(sorted(st["tracks"])),
+                    ),
+                )
+            inserted_or_updated += 1
+
+        self.conn.commit()
+        return inserted_or_updated, bird_events
+
+    def export_csv_and_json(self, out_dir: str | Path = "data") -> tuple[Path, Path]:
+        out = Path(out_dir)
+        out.mkdir(parents=True, exist_ok=True)
+        rows = [
+            dict(r)
+            for r in self.conn.execute(
+                """
+                SELECT
+                    serial_number, alarm_id, alert_time_ms, alert_iso_local,
+                    local_date, local_hour, local_weekday, is_bird,
+                    primary_species_en, primary_species_local, all_species_json,
+                    max_confidence, avg_confidence, track_count, frame_count,
+                    ai_status, video_mode, pic_key, record_dir, ai_record_dir,
+                    local_pic_path, local_thumb_path, local_video_path
+                FROM events
+                ORDER BY alert_time_ms DESC
+                """
+            ).fetchall()
+        ]
+
+        json_path = out / "events.json"
+        json_path.write_text(json.dumps(rows, indent=2, ensure_ascii=False), encoding="utf-8")
+
+        csv_path = out / "events.csv"
+        if rows:
+            with csv_path.open("w", newline="", encoding="utf-8") as f:
+                writer = csv.DictWriter(f, fieldnames=list(rows[0].keys()))
+                writer.writeheader()
+                writer.writerows(rows)
+        else:
+            csv_path.write_text("", encoding="utf-8")
+        return csv_path, json_path
+
+    def summary_stats(self, lang: str = "en") -> dict[str, Any]:
+        non_bird_lbl = NON_BIRD_LABEL.get(lang, NON_BIRD_LABEL["en"])
+        total_events = self.conn.execute("SELECT COUNT(*) FROM events").fetchone()[0]
+        bird_events = self.conn.execute("SELECT COUNT(*) FROM events WHERE is_bird = 1").fetchone()[0]
+        date_bounds = self.conn.execute(
+            "SELECT MIN(local_date) AS first_date, MAX(local_date) AS last_date, COUNT(DISTINCT local_date) AS active_days FROM events"
+        ).fetchone()
+
+        by_species = [
+            dict(r)
+            for r in self.conn.execute(
+                """
+                SELECT
+                    COALESCE(primary_species_en, ?) AS species_en,
+                    COALESCE(primary_species_local, primary_species_en, ?) AS species_local,
+                    is_bird,
+                    COUNT(*) AS visits,
+                    ROUND(AVG(max_confidence), 1) AS avg_conf,
+                    MAX(max_confidence) AS best_conf,
+                    MIN(local_date) AS first_seen,
+                    MAX(local_date) AS last_seen
+                FROM events
+                GROUP BY primary_species_en, primary_species_local, is_bird
+                ORDER BY is_bird DESC, visits DESC, species_local ASC
+                """,
+                (non_bird_lbl, non_bird_lbl),
+            ).fetchall()
+        ]
+
+        by_day = [
+            dict(r)
+            for r in self.conn.execute(
+                """
+                SELECT
+                    local_date,
+                    COUNT(*) AS total,
+                    SUM(CASE WHEN is_bird = 1 THEN 1 ELSE 0 END) AS birds,
+                    COALESCE(primary_species_local, primary_species_en, 'Other') AS species_local
+                FROM events
+                GROUP BY local_date, primary_species_local, primary_species_en
+                ORDER BY local_date ASC
+                """
+            ).fetchall()
+        ]
+
+        by_hour = [
+            dict(r)
+            for r in self.conn.execute(
+                """
+                SELECT
+                    local_hour,
+                    COUNT(*) AS total,
+                    SUM(CASE WHEN is_bird = 1 THEN 1 ELSE 0 END) AS birds,
+                    COALESCE(primary_species_local, primary_species_en, 'Other') AS species_local
+                FROM events
+                WHERE is_bird = 1
+                GROUP BY local_hour, primary_species_local, primary_species_en
+                ORDER BY local_hour ASC
+                """
+            ).fetchall()
+        ]
+
+        recent = [
+            dict(r)
+            for r in self.conn.execute(
+                """
+                SELECT
+                    alarm_id, alert_iso_local, local_date, local_hour,
+                    COALESCE(primary_species_local, primary_species_en, ?) AS species_local,
+                    COALESCE(primary_species_en, '') AS species_en,
+                    is_bird, max_confidence, track_count, frame_count
+                FROM events
+                ORDER BY alert_time_ms DESC
+                LIMIT 12
+                """,
+                (non_bird_lbl,),
+            ).fetchall()
+        ]
+
+        avg_conf_row = self.conn.execute(
+            "SELECT ROUND(AVG(max_confidence), 1) FROM events WHERE is_bird = 1 AND max_confidence IS NOT NULL"
+        ).fetchone()
+        multi_bird = self.conn.execute(
+            "SELECT COUNT(*) FROM events WHERE is_bird = 1 AND track_count > 1"
+        ).fetchone()[0]
+
+        hour_totals: Counter[int] = Counter()
+        for r in by_hour:
+            hour_totals[int(r["local_hour"])] += int(r["birds"])
+        peak_hour = hour_totals.most_common(1)[0] if hour_totals else None
+
+        gallery_rows = self.conn.execute(
+            """
+            SELECT
+                alarm_id, alert_iso_local, local_date, local_hour,
+                COALESCE(primary_species_local, primary_species_en, 'Bird') AS species_local,
+                COALESCE(primary_species_en, '') AS species_en,
+                track_count, frame_count,
+                local_thumb_path, local_pic_path, local_video_path
+            FROM events
+            WHERE is_bird = 1 AND (local_thumb_path IS NOT NULL OR local_pic_path IS NOT NULL)
+            ORDER BY alert_time_ms DESC
+            LIMIT 48
+            """
+        ).fetchall()
+        gallery = []
+        for gr in gallery_rows:
+            d = dict(gr)
+            thumb = d["local_thumb_path"] or d["local_pic_path"]
+            if thumb and Path(thumb).exists():
+                d["thumb_path"] = thumb
+                d["has_video"] = bool(d["local_video_path"] and Path(d["local_video_path"]).exists())
+                gallery.append(d)
+
+        photos_saved = self.conn.execute(
+            "SELECT COUNT(*) FROM events WHERE local_pic_path IS NOT NULL"
+        ).fetchone()[0]
+        videos_saved = self.conn.execute(
+            "SELECT COUNT(*) FROM events WHERE local_video_path IS NOT NULL"
+        ).fetchone()[0]
+
+        return {
+            "total_events": total_events,
+            "bird_events": bird_events,
+            "non_bird_events": total_events - bird_events,
+            "first_date": date_bounds["first_date"],
+            "last_date": date_bounds["last_date"],
+            "active_days": date_bounds["active_days"],
+            "avg_confidence": avg_conf_row[0],
+            "multi_bird_visits": multi_bird,
+            "peak_hour": {"hour": peak_hour[0], "visits": peak_hour[1]} if peak_hour else None,
+            "photos_saved": photos_saved,
+            "videos_saved": videos_saved,
+            "by_species": by_species,
+            "by_day": by_day,
+            "by_hour": by_hour,
+            "recent": recent,
+            "gallery": gallery,
+        }
